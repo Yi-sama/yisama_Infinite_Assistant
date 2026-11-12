@@ -568,33 +568,27 @@ export function installAssistantUI(options = {}) {
     className: 'y-native-check', hidden: '', 'data-testid': 'codex-check-panel', 'aria-label': 'Codex 自检',
   })
   const nativeCheckResult = el('p', { role: 'status', 'data-testid': 'codex-check-result' })
-  const nativeCheckCost = el('small', { className: 'y-native-check-cost', 'data-testid': 'codex-check-cost' },
-    '此处会消耗一定额度，用于尝试启用 Ultra、Fast 等功能。')
-  const nativeUpdateNote = el('small', { 'data-testid': 'codex-update-policy' })
   const nativeCheckActions = el('div', { className: 'y-native-check__actions' })
-  const nativeRepairButton = el('button', {
-    type: 'button', className: 'y-button y-button--accent', 'data-testid': 'codex-repair',
-  }, '修复 Fast / Ultra')
   const nativeCheckClose = el('button', {
     type: 'button', className: 'y-button y-button--quiet', 'data-testid': 'codex-check-close',
   }, '收起')
-  nativeCheckActions.append(nativeRepairButton, nativeCheckClose)
+  nativeCheckActions.append(nativeCheckClose)
   const nativeRepairConfirmation = el('section', {
     hidden: '', 'data-testid': 'codex-repair-confirmation',
   })
-  const nativeRepairConfirmText = el('p', {},
-    '将尝试修复 Fast、Ultra，必要时刷新 Codex 页面。请先保存草稿并等待所有任务完成；不会强制结束任务。')
+  const nativeRepairConfirmText = el('p', { 'data-testid': 'codex-check-cost' },
+    '自检会消耗一定额度，是否继续？')
   const nativeRepairConfirmActions = el('div', { className: 'y-native-check__actions' })
   const nativeRepairCancel = el('button', {
     type: 'button', className: 'y-button y-button--quiet', 'data-testid': 'codex-repair-cancel',
   }, '取消')
   const nativeRepairConfirm = el('button', {
     type: 'button', className: 'y-button y-button--accent', 'data-testid': 'codex-repair-confirm',
-  }, '确认修复')
+  }, '确定')
   nativeRepairConfirmActions.append(nativeRepairCancel, nativeRepairConfirm)
   nativeRepairConfirmation.append(nativeRepairConfirmText, nativeRepairConfirmActions)
-  nativeCheckPanel.append(nativeCheckResult, nativeUpdateNote, nativeCheckActions, nativeRepairConfirmation)
-  actions.append(rechargeButton, nativeCheckButton, nativeCheckCost, nativeCheckPanel, helpButton, accountFooter)
+  nativeCheckPanel.append(nativeCheckResult, nativeCheckActions, nativeRepairConfirmation)
+  actions.append(rechargeButton, nativeCheckButton, nativeCheckPanel, helpButton, accountFooter)
   const confirmation = el('section', { className: 'y-confirm', hidden: '', 'data-testid': 'restore-confirmation' })
   const confirmationText = el('p', {}, '将退出 yisama 登录、停用助手线路，并恢复使用助手之前的配置。确认后会自动关闭并重新打开 Codex，请先保存草稿并等待任务完成。')
   const restoreConsent = restartConsent('restore-allow-interrupt')
@@ -750,19 +744,19 @@ export function installAssistantUI(options = {}) {
     setupPending: data?.setupPending === true,
   })
   const nativeCheckMessages = {
-    ready: 'Fast / Ultra 本地控件检查通过，实际线路效果以对话为准。',
-    repairable: '检测到模型同步或控件加载异常。',
-    repairing: '正在进行本地修复，请稍候。必要时会刷新页面。',
-    unsupported: '当前 Codex 控件接口与内置适配规则不兼容，未能修复。请更新无限助手；不会用 GPT 自动改代码。',
-    configuration: '未检测到助手管理的有效配置，请先登录并应用模型。',
-    'account-change': 'Codex 当前登录与助手配置不一致，请使用面板中的重启确认入口应用登录。',
-    unavailable: '暂时无法读取 Codex 本地控件状态，未进行修复，请稍后重新自检。',
-    connection: '无法连接本机 Codex 服务，未进行修复。请检查客户端是否正常运行。',
-    'not-offered': '当前线路未提供 Fast 或 Ultra，本地修复不会强行开启未提供的能力。',
-    blocked: '还有草稿或运行中的任务，未进行修复。完成后请重新点击，不会延后自动执行。',
-    error: '本地修复未完成，请重新自检；如仍不兼容，请更新无限助手。',
-    'ai-error': '模型自检未完成，请检查当前模型和网络后手动重试。',
-    'quota-low': '可用额度不足，未完成 Codex 自检。',
+    ready: '自检通过。',
+    repairable: '未完成修复，请更新无限助手后重试。',
+    repairing: '正在修复…',
+    unsupported: '当前版本不兼容，请更新无限助手。',
+    configuration: '请先登录并应用模型。',
+    'account-change': '登录已变化，请重启 Codex 后重试。',
+    unavailable: '暂时无法自检，请稍后重试。',
+    connection: '无法连接 Codex，请稍后重试。',
+    'not-offered': '当前线路未提供 Fast 或 Ultra。',
+    blocked: '请先保存草稿并等待任务结束，再重新自检。',
+    error: '修复未完成，请重新自检。',
+    'ai-error': '自检未完成，请检查模型和网络。',
+    'quota-low': '额度不足，未完成自检。',
   }
   const normalizeNativeCheck = (data) => ({
     status: Object.hasOwn(nativeCheckMessages, data?.status) ? data.status : 'unavailable',
@@ -1107,26 +1101,16 @@ export function installAssistantUI(options = {}) {
     actions.hidden = !state.loggedIn && !state.configured
     rechargeButton.hidden = !state.loggedIn
     nativeCheckButton.hidden = !state.configured
-    nativeCheckCost.hidden = !state.configured
     nativeCheckButton.disabled = busy || Boolean(state.nativeRepairAt)
-    nativeCheckButton.textContent = hasActivePending('codexCheck') ? '正在自检…' : 'Codex 自检'
+    nativeCheckButton.textContent = hasActivePending('codexCheck') || hasActivePending('codexRepair')
+      || state.nativeRepairAt ? '正在自检…' : 'Codex 自检'
     nativeCheckPanel.hidden = !state.nativeCheckOpen || !state.configured
     const diagnosing = hasActivePending('codexCheck') || hasActivePending('codexRepair')
-    nativeCheckResult.textContent = diagnosing ? '正在分析 Codex 与 Fast / Ultra 状态…'
+    nativeCheckResult.hidden = !nativeRepairConfirmation.hidden
+    nativeCheckActions.hidden = !nativeRepairConfirmation.hidden
+    nativeCheckResult.textContent = diagnosing ? '正在自检…'
       : nativeCheckMessages[state.nativeCheck?.status] || ''
-    if (!diagnosing && state.nativeCheck?.summary) nativeCheckResult.textContent += ` 模型分析：${state.nativeCheck.summary}`
-    if (state.nativeCheck?.status === 'ready' && state.nativeCheck.fast !== state.nativeCheck.ultra) {
-      nativeCheckResult.textContent += ` 当前线路${state.nativeCheck.fast ? '提供 Fast，未列出 Ultra' : '提供 Ultra，未列出 Fast'}。`
-    }
-    const updatePolicy = state.nativeCheck?.updates
-    nativeUpdateNote.textContent = updatePolicy === 'launch-disabled'
-      ? '通过 yisama 启动时已设置禁用 Codex 内置自动更新；Microsoft Store 等外部更新不受此开关控制。'
-      : updatePolicy === 'activation-unverified'
-        ? '当前使用 Windows 应用激活启动，无法确认内置更新开关生效；Microsoft Store 更新未关闭。'
-        : '尚未确认 Codex 内置自动更新已停用；新版启动设置需下次通过 yisama 启动生效。'
     nativeCheckClose.disabled = Boolean(state.nativeRepairAt)
-    nativeRepairButton.hidden = !state.nativeCheck?.canRepair || !nativeRepairConfirmation.hidden
-    nativeRepairButton.disabled = busy || Boolean(state.nativeRepairAt)
     nativeRepairConfirm.disabled = busy || Boolean(state.nativeRepairAt)
     nativeRepairCancel.disabled = busy || Boolean(state.nativeRepairAt)
     helpButton.hidden = !state.loggedIn
@@ -1700,24 +1684,21 @@ export function installAssistantUI(options = {}) {
   addListener(nativeCheckButton, 'click', () => {
     if (nativeCheckButton.disabled || nativeCheckButton.hidden) return
     state.nativeCheckOpen = true
-    nativeRepairConfirmation.hidden = true
-    request('codexCheck')
+    nativeRepairConfirmation.hidden = false
+    render()
   })
   addListener(nativeCheckClose, 'click', () => {
     state.nativeCheckOpen = false
     nativeRepairConfirmation.hidden = true
     render()
   })
-  addListener(nativeRepairButton, 'click', () => {
-    nativeRepairConfirmation.hidden = false
-    render()
-  })
   addListener(nativeRepairCancel, 'click', () => {
     nativeRepairConfirmation.hidden = true
+    state.nativeCheckOpen = false
     render()
   })
   addListener(nativeRepairConfirm, 'click', () => {
-    if (nativeRepairConfirm.disabled || !state.nativeCheck?.canRepair) return
+    if (nativeRepairConfirm.disabled || nativeRepairConfirmation.hidden) return
     nativeRepairConfirmation.hidden = true
     request('codexRepair', { confirmed: true })
   })

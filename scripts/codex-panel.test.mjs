@@ -998,38 +998,28 @@ test('native controls reload only after a click and never queue behind a draft o
   assert.equal(await button.isHidden(), true)
 })
 
-test('manual Codex self-check shows a quota note before one click and retains repair safety confirmation', async (t) => {
+test('Codex self-check requires one brief confirmation before checking and repairing', async (t) => {
   const app = await fixture(t)
   if (!app) return
   const { page, commands, next, respond, open } = app
   await respond(await next('status'), { ok: true, data: signedIn() })
   await open(signedIn())
   const quotaNote = page.locator('[data-testid="codex-check-cost"]')
-  assert.equal(await quotaNote.isVisible(), true)
-  assert.equal(await quotaNote.innerText(), '此处会消耗一定额度，用于尝试启用 Ultra、Fast 等功能。')
+  assert.equal(await quotaNote.isVisible(), false)
+  assert.equal(await quotaNote.innerText(), '自检会消耗一定额度，是否继续？')
   assert.equal(await page.locator('[data-testid="codex-check-panel"]').isHidden(), true)
   assert.equal(commands.some((entry) => entry.action === 'codexCheck' || entry.action === 'codexRepair'), false)
   await page.evaluate(() => window.__yisamaInfiniteAssistant.nativeStatus('unsupported'))
   assert.match(await page.locator('[data-testid="message"]').innerText(), /Codex 自检/)
   await page.locator('[data-testid="codex-check"]').click()
-  const check = await next('codexCheck')
-  assert.equal(await page.locator('[data-testid="codex-check"]').isDisabled(), true)
-  await respond(check, { ok: true, data: {
-    status: 'repairable', canRepair: true, fast: true, ultra: true, billing: 'account', updates: 'launch-disabled',
-    summary: '建议重新同步本机控件。',
-    ignoredSecret: 'sk-private-test',
-  } })
-  assert.equal(commands.filter((entry) => entry.action === 'codexCheck').length, 1)
-  assert.doesNotMatch(await page.locator('[data-testid="assistant-panel"]').innerText(), /不调用 GPT|不消耗额度|确认付费/)
-  assert.match(await page.locator('[data-testid="codex-check-result"]').innerText(), /模型分析：建议重新同步/)
-  assert.match(await page.locator('[data-testid="codex-update-policy"]').innerText(), /Microsoft Store.*不受/)
-  assert.doesNotMatch(await page.locator('[data-testid="codex-check-panel"]').innerText(), /sk-private/)
-  await page.locator('[data-testid="codex-repair"]').click()
-  assert.equal(commands.some((entry) => entry.action === 'codexRepair'), false)
+  assert.equal(commands.some((entry) => entry.action === 'codexCheck' || entry.action === 'codexRepair'), false)
   assert.equal(await page.locator('[data-testid="codex-repair-confirmation"]').isVisible(), true)
+  assert.equal(await page.locator('[data-testid="codex-check-panel"]').innerText(),
+    '自检会消耗一定额度，是否继续？\n\n取消\n确定')
   await page.locator('[data-testid="codex-repair-cancel"]').click()
+  assert.equal(await page.locator('[data-testid="codex-check-panel"]').isHidden(), true)
   assert.equal(commands.some((entry) => entry.action === 'codexRepair'), false)
-  await page.locator('[data-testid="codex-repair"]').click()
+  await page.locator('[data-testid="codex-check"]').click()
   await fs.mkdir(output, { recursive: true })
   for (const width of [1280, 390, 280]) {
     await page.setViewportSize({ width, height: 844 })
@@ -1044,9 +1034,14 @@ test('manual Codex self-check shows a quota note before one click and retains re
   await page.locator('[data-testid="codex-repair-confirm"]').click()
   const repair = await next('codexRepair')
   assert.equal(repair.confirmed, true)
+  assert.equal(await page.locator('[data-testid="codex-check"]').isDisabled(), true)
+  assert.equal(await page.locator('[data-testid="codex-check-result"]').innerText(), '正在自检…')
+  await page.locator('[data-testid="codex-repair-confirm"]').evaluate((node) => node.click())
+  assert.equal(commands.filter((entry) => entry.action === 'codexRepair').length, 1)
   await respond(repair, { ok: false, code: 'CODEX_REPAIR_BLOCKED' })
-  assert.match(await page.locator('[data-testid="codex-check-result"]').innerText(), /未进行修复.*不会延后自动执行/)
-  assert.equal(await page.locator('[data-testid="codex-repair"]').isHidden(), true)
+  assert.equal(await page.locator('[data-testid="codex-check-result"]').innerText(),
+    '请先保存草稿并等待任务结束，再重新自检。')
+  assert.equal(await page.locator('[data-testid="codex-repair"]').count(), 0)
   await page.waitForTimeout(100)
   assert.equal(commands.filter((entry) => entry.action === 'codexRepair').length, 1)
 })
@@ -1058,17 +1053,22 @@ test('model diagnostic failures stay manual and never render model output as HTM
   await respond(await next('status'), { ok: true, data: signedIn() })
   await open(signedIn())
   await page.locator('[data-testid="codex-check"]').click()
-  await respond(await next('codexCheck'), { ok: true, data: {
+  await page.locator('[data-testid="codex-repair-confirm"]').click()
+  await respond(await next('codexRepair'), { ok: true, data: {
     status: 'ready', summary: '<img src=x onerror="window.untrustedModelCode=true">', fast: true, ultra: true,
   } })
   assert.equal(await page.locator('[data-testid="codex-check-result"] img').count(), 0)
   assert.equal(await page.evaluate(() => window.untrustedModelCode), undefined)
+  assert.equal(await page.locator('[data-testid="codex-check-result"]').innerText(), '自检通过。')
+  assert.doesNotMatch(await page.locator('[data-testid="codex-check-panel"]').innerText(), /模型分析|Microsoft Store|img src/)
   await page.locator('[data-testid="codex-check"]').click()
-  await respond(await next('codexCheck'), { ok: false, code: 'CODEX_DIAGNOSTIC_BALANCE', error: 'sk-private' })
-  assert.match(await page.locator('[data-testid="codex-check-result"]').innerText(), /可用额度不足/)
-  assert.equal(await page.locator('[data-testid="codex-repair"]').isHidden(), true)
+  await page.locator('[data-testid="codex-repair-confirm"]').click()
+  await respond(await next('codexRepair'), { ok: false, code: 'CODEX_DIAGNOSTIC_BALANCE', error: 'sk-private' })
+  assert.match(await page.locator('[data-testid="codex-check-result"]').innerText(), /额度不足/)
+  assert.equal(await page.locator('[data-testid="codex-repair"]').count(), 0)
   await page.waitForTimeout(100)
-  assert.equal(commands.filter((entry) => entry.action === 'codexCheck').length, 2)
+  assert.equal(commands.filter((entry) => entry.action === 'codexRepair').length, 2)
+  assert.equal(commands.filter((entry) => entry.action === 'codexCheck').length, 0)
   assert.doesNotMatch(await page.locator('[data-testid="codex-check-result"]').innerText(), /sk-private|img src/)
 })
 
@@ -1079,12 +1079,13 @@ test('self-check rejects unknown adapters and never advertises app-activation up
   await respond(await next('status'), { ok: true, data: signedIn() })
   await open(signedIn())
   await page.locator('[data-testid="codex-check"]').click()
-  await respond(await next('codexCheck'), { ok: true, data: {
+  await page.locator('[data-testid="codex-repair-confirm"]').click()
+  await respond(await next('codexRepair'), { ok: true, data: {
     status: 'unsupported', canRepair: true, updates: 'activation-unverified',
   } })
-  assert.match(await page.locator('[data-testid="codex-check-result"]').innerText(), /未能修复.*更新无限助手/)
-  assert.equal(await page.locator('[data-testid="codex-repair"]').isHidden(), true)
-  assert.match(await page.locator('[data-testid="codex-update-policy"]').innerText(), /无法确认.*商店|无法确认.*Microsoft Store/)
+  assert.equal(await page.locator('[data-testid="codex-check-result"]').innerText(), '当前版本不兼容，请更新无限助手。')
+  assert.equal(await page.locator('[data-testid="codex-repair"]').count(), 0)
+  assert.equal(await page.locator('[data-testid="codex-update-policy"]').count(), 0)
 })
 
 test('manual repair survives renderer reinjection and reports success only after native readiness', async (t) => {
@@ -1099,10 +1100,10 @@ test('manual repair survives renderer reinjection and reports success only after
   await page.evaluate(installAssistantUI, { allowTestLocation: true })
   await respond(await next('status'), { ok: true, data: signedIn() })
   assert.equal(await page.locator('[data-testid="assistant-panel"]').isVisible(), true)
-  assert.match(await page.locator('[data-testid="codex-check-result"]').innerText(), /正在进行本地修复/)
+  assert.equal(await page.locator('[data-testid="codex-check-result"]').innerText(), '正在修复…')
   assert.equal(await page.locator('[data-testid="codex-check"]').isDisabled(), true)
   await page.evaluate(() => window.__yisamaInfiniteAssistant.nativeStatus('synced'))
-  assert.match(await page.locator('[data-testid="codex-check-result"]').innerText(), /检查通过.*实际线路/)
+  assert.equal(await page.locator('[data-testid="codex-check-result"]').innerText(), '自检通过。')
   assert.equal(await page.locator('[data-testid="codex-check"]').isEnabled(), true)
   assert.equal(await page.evaluate(() => window.sessionStorage.getItem('yisama-codex-self-check-v1')), null)
   assert.equal(commands.some((entry) => entry.action === 'codexCheck' || entry.action === 'codexRepair'), false)
@@ -1155,9 +1156,8 @@ test('manual repair finishes after one real renderer reload without another diag
   await prepare(true)
   assert.equal((await target.syncModels(settings)).status, 'synced')
   assert.equal(await page.locator('[data-testid="assistant-panel"]').isVisible(), true)
-  assert.match(await page.locator('[data-testid="codex-check-result"]').innerText(), /检查通过/)
-  assert.equal(await page.locator('[data-testid="codex-check-cost"]').innerText(),
-    '此处会消耗一定额度，用于尝试启用 Ultra、Fast 等功能。')
+  assert.equal(await page.locator('[data-testid="codex-check-result"]').innerText(), '自检通过。')
+  assert.equal(await page.locator('[data-testid="codex-check-cost"]').isVisible(), false)
   assert.equal((await target.checkNative(settings)).status, 'ready')
   assert.equal(reloads, 1)
 })
