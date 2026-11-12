@@ -171,11 +171,15 @@ export function installAssistantUI(options = {}) {
   style.textContent = `
     ${R}{--y-bg:#07070b;--y-bg2:#0d0d13;--y-bg3:#15151e;--y-line:rgba(255,255,255,.08);--y-line2:rgba(255,255,255,.14);--y-fg:#f3efe8;--y-fg2:rgba(243,239,232,.66);--y-fg3:rgba(243,239,232,.42);--y-mag:#e060c0;--y-vio:#8060e0;--y-cyan:#20c0e0;--y-grad:linear-gradient(100deg,#e060c0 0%,#8060e0 48%,#20c0e0 100%);--y-amber:#f2b45c;--y-red:#ff8a7a;--y-ease:cubic-bezier(.16,1,.3,1);--y-sans:"Inter Tight","Noto Sans SC","PingFang SC","Microsoft YaHei UI","Segoe UI",system-ui,sans-serif;--y-mono:"JetBrains Mono",ui-monospace,"Cascadia Mono",Consolas,monospace;position:fixed;inset:0;z-index:2147483000;pointer-events:none;color:var(--y-fg);font:13px/1.45 var(--y-sans);-webkit-font-smoothing:antialiased;color-scheme:dark}
     ${R} *{box-sizing:border-box}
-    ${R} .y-native-check{border-top:1px solid var(--y-line2);padding:12px 0;display:grid;gap:10px}
-    ${R} .y-native-check p{margin:0;overflow-wrap:anywhere}
+    ${R} .y-native-check{border-top:1px solid var(--y-line);padding:14px 0 4px;display:grid;gap:12px}
+    ${R} .y-native-check p{margin:0;color:var(--y-fg2);font-size:12px;font-weight:400;line-height:1.6;overflow-wrap:anywhere}
     ${R} .y-native-check small{color:var(--y-fg2);line-height:1.6;overflow-wrap:anywhere}
-    ${R} .y-native-check__actions{display:flex;gap:8px;flex-wrap:wrap}
-    ${R} .y-native-check-cost{display:block;color:var(--y-fg2);font-size:11px;line-height:1.6;overflow-wrap:anywhere}
+    ${R} .y-native-check__actions{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
+    ${R} .y-native-check__confirmation{display:grid;gap:14px}
+    ${R} .y-native-check .y-button{width:72px;min-width:0;height:32px;min-height:0;padding:0 12px;border-radius:6px;font-size:12px;font-weight:500;box-shadow:none}
+    ${R} .y-native-check .y-button--quiet{border-color:var(--y-line);background:transparent;color:var(--y-fg2)}
+    ${R} .y-native-check .y-button--accent{background:var(--y-fg);color:var(--y-bg)}
+    ${R} .y-native-check .y-button:focus-visible{outline:2px solid var(--y-cyan);outline-offset:3px}
     ${R} [hidden]{display:none!important}
     ${R} button,${R} input{font:inherit;color:inherit}
     ${R} button{margin:0;border:0;background:none;cursor:pointer}
@@ -574,7 +578,7 @@ export function installAssistantUI(options = {}) {
   }, '收起')
   nativeCheckActions.append(nativeCheckClose)
   const nativeRepairConfirmation = el('section', {
-    hidden: '', 'data-testid': 'codex-repair-confirmation',
+    className: 'y-native-check__confirmation', hidden: '', 'data-testid': 'codex-repair-confirmation',
   })
   const nativeRepairConfirmText = el('p', { 'data-testid': 'codex-check-cost' },
     '自检会消耗一定额度，是否继续？')

@@ -1027,6 +1027,15 @@ test('Codex self-check requires one brief confirmation before checking and repai
     const overflow = await page.locator('[data-testid="codex-check-panel"]').evaluate((node) =>
       [...node.querySelectorAll('button,p,small')].some((child) => child.scrollWidth > child.clientWidth + 1))
     assert.equal(overflow, false, `self-check text must fit at ${width}px`)
+    const confirm = page.locator('[data-testid="codex-repair-confirm"]')
+    const cancel = page.locator('[data-testid="codex-repair-cancel"]')
+    const confirmBox = await confirm.boundingBox()
+    const cancelBox = await cancel.boundingBox()
+    assert.equal(confirmBox.width, 72)
+    assert.equal(confirmBox.height, 32)
+    assert.equal(cancelBox.width, confirmBox.width)
+    assert.equal(cancelBox.y, confirmBox.y)
+    assert.equal(await confirm.evaluate((node) => getComputedStyle(node).boxShadow), 'none')
     await page.locator('[data-testid="assistant-panel"]').screenshot({
       path: path.join(output, `assistant-codex-self-check-${width}.png`),
     })
