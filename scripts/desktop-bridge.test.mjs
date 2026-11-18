@@ -44,6 +44,9 @@ async function fixture(t, { groups = { auto: { desc: 'All' }, premium: { ratio: 
     if (url.pathname === '/api/status') {
       return reply({ success: true, data: { quota_per_unit: 500000, quota_display_type: 'USD' } })
     }
+    if (url.pathname === '/api/pricing' && (state.pricing || state.fastRates)) {
+      return reply({ success: true, data: state.pricing || [], fast_mode_rates: state.fastRates })
+    }
     if (url.pathname === '/api/assistant/auth/options') {
       return reply({ success: true, data: {
         password_login_enabled: true, register_enabled: true, email_verification_enabled: emailVerification,
@@ -142,7 +145,7 @@ async function fixture(t, { groups = { auto: { desc: 'All' }, premium: { ratio: 
     if (/^\/api\/token\/\d+$/.test(url.pathname)) {
       const key = state.keys.find((item) => item.id === Number(url.pathname.split('/').at(-1)))
       return reply({ success: true, data: { ...key,
-        fast_mode_available: !state.fastUnavailableGroups.includes(key.group) } })
+        fast_mode_available: !state.fastUnavailableGroups.includes(key.group), ...state.keyResponse } })
     }
     return reply({ success: false }, 404)
   })
@@ -313,7 +316,7 @@ test('desktop bridge projects only public state over serialized stdio requests',
   assert.equal(login.data.groupLabel, 'All')
   assert.equal(login.data.model, 'gpt-5-codex')
   assert.equal(login.data.restartRequired, true)
-  assert.deepEqual(login.data.models, ['gpt-5-codex', 'gpt-5'])
+  assert.deepEqual(login.data.models, ['gpt-5', 'gpt-5-codex'])
   let config = parse(await fs.readFile(files.config, 'utf8'))
   assert.equal(config.service_tier, 'fast')
   assert.equal(config.model_reasoning_effort, 'ultra')
@@ -345,7 +348,7 @@ test('desktop bridge projects only public state over serialized stdio requests',
   assert.equal(state.keys[0].group, 'premium')
 
   const invalid = await bridge.raw('{not json')
-  assert.deepEqual(invalid, {
+  assert.deepEqual(invalid, process.env.YISAMA_TEST_BUNDLED_ASSISTANT ? null : {
     id: null,
     ok: false,
     error: '操作未完成，请检查网络或联系管理员；未输出账号敏感信息。',
@@ -457,7 +460,8 @@ test('two installations keep independent credentials, Fast settings and groups a
     'another computer must never reuse the first computer credential')
   assert.notEqual(secondSaved.keyName, firstSaved.keyName)
   assert.equal(state.keys.length, 2)
-  assert.equal(state.keys.find((key) => key.id === firstSaved.keyId).fast_mode, false)
+  assert.equal(state.keys.find((key) => key.id === firstSaved.keyId).fast_mode, true,
+    'a conversation toggle must not change even its own device token flag')
   assert.equal(state.keys.find((key) => key.id === secondSaved.keyId).fast_mode, true)
   assert.equal((await first.request({ id: 3, action: 'status' })).ok, true)
   assert.equal(parse(await fs.readFile(files.config, 'utf8')).service_tier, 'standard')
@@ -540,7 +544,7 @@ test('legacy shared credentials migrate without changing another device or the l
   assert.equal((await bridge.close()).stderr, '')
 })
 
-test('native Fast changes only the owned key flag and preserves capability after Standard is saved', async (t) => {
+test('native Fast validates the owned key without mutating shared flags or local preferences', async (t) => {
   const { state, env, files } = await fixture(t)
   const bridge = bridgeClient(env)
   t.after(() => { if (bridge.child.exitCode === null) bridge.child.kill() })
@@ -555,10 +559,10 @@ test('native Fast changes only the owned key flag and preserves capability after
     'Fast uses the local session and verifies ownership through the assistant key')
   assert.equal(state.calls.slice(beforeFast).filter((call) =>
     call.path === `/api/token/${saved.keyId}` && call.method === 'GET').length, 1,
-  'Fast confirms ownership once and validates the update response instead of rereading the key')
-  assert.deepEqual(state.keys[0], { ...keyBefore, fast_mode: false })
-  assert.deepEqual(state.calls.filter((call) => call.method === 'PUT').at(-1).body,
-    { id: saved.keyId, fast_mode: false })
+  'Fast confirms ownership once without writing or rereading the key')
+  assert.deepEqual(state.keys[0], keyBefore)
+  assert.ok(state.calls.slice(beforeFast).every((call) => call.method === 'GET'),
+    'per-conversation validation must not send token updates')
   assert.equal(await fs.readFile(files.config, 'utf8'), before, 'the native setter owns local persistence')
   await fs.writeFile(files.config, before.replace('service_tier = "fast"', 'service_tier = "standard"'), 'utf8')
   assert.equal((await bridge.request({ id: 3, action: 'status' })).ok, true)
@@ -572,7 +576,7 @@ test('native Fast changes only the owned key flag and preserves capability after
   assert.equal((await bridge.close()).stderr, '')
 })
 
-test('native Fast cannot change foreign credentials or claim an unconfirmed server update', async (t) => {
+test('native Fast rejects mismatched or inactive ownership and unavailable group capability', async (t) => {
   const { state, env, files } = await fixture(t)
   const bridge = bridgeClient(env)
   t.after(() => { if (bridge.child.exitCode === null) bridge.child.kill() })
@@ -582,21 +586,56 @@ test('native Fast cannot change foreign credentials or claim an unconfirmed serv
   assert.equal((await bridge.request({ id: 2, action: 'fast', enabled: false, keyFingerprint: fingerprint })).ok, false)
   assert.equal(state.keys[0].fast_mode, true)
   assert.equal(state.calls.filter((call) => call.method === 'PUT').length, 0)
-  state.ignoreFastUpdate = true
-  assert.equal((await bridge.request({ id: 3, action: 'fast', enabled: false,
-    keyFingerprint: saved.keyFingerprint })).ok, false)
-  state.ignoreFastUpdate = false
-  state.fastUpdateFailure = true
-  assert.equal((await bridge.request({ id: 4, action: 'fast', enabled: false,
-    keyFingerprint: saved.keyFingerprint })).ok, false)
+  for (const [index, keyResponse] of [
+    { id: saved.keyId + 1 }, { name: 'yisama:codex:another-device' },
+    { user_id: saved.userId + 1 }, { status: 2 }, { group: 'premium' },
+    { fast_mode_available: false },
+  ].entries()) {
+    state.keyResponse = keyResponse
+    const rejected = await bridge.request({ id: 10 + index, action: 'fast', enabled: true,
+      keyFingerprint: saved.keyFingerprint })
+    assert.equal(rejected.ok, false, JSON.stringify(keyResponse))
+  }
+  const disabled = await bridge.request({ id: 20, action: 'fast', enabled: false,
+    keyFingerprint: saved.keyFingerprint })
+  assert.deepEqual(disabled, { id: 20, ok: true, data: { enabled: false } },
+    'clearing Fast remains possible after group capability is revoked')
+  state.keyResponse = null
   assert.equal(state.keys[0].fast_mode, true)
-  state.fastUpdateFailure = false
   const before = await fs.readFile(files.config, 'utf8')
   await fs.writeFile(files.config, before.replace('model_provider = "yisama"', 'model_provider = "other"'), 'utf8')
   const writes = state.calls.filter((call) => call.method === 'PUT').length
   assert.equal((await bridge.request({ id: 5, action: 'fast', enabled: false,
     keyFingerprint: saved.keyFingerprint })).ok, false)
   assert.equal(state.calls.filter((call) => call.method === 'PUT').length, writes)
+  assert.equal((await bridge.close()).stderr, '')
+})
+
+test('status preserves the locally saved Fast preference independently of the shared token flag', async (t) => {
+  const { state, env, files } = await fixture(t)
+  const bridge = bridgeClient(env)
+  t.after(() => { if (bridge.child.exitCode === null) bridge.child.kill() })
+  assert.equal((await bridge.request({ id: 1, action: 'login' })).ok, true)
+  let config = parse(await fs.readFile(files.config, 'utf8'))
+  for (const [index, tier] of ['standard', 'priority', 'fast', 'default', undefined].entries()) {
+    if (tier === undefined) delete config.service_tier
+    else config.service_tier = tier
+    await fs.writeFile(files.config, stringify(config), 'utf8')
+    const before = await fs.readFile(files.config, 'utf8')
+    state.keys[0].fast_mode = !['fast', 'priority'].includes(tier)
+    const callsBefore = state.calls.length
+    const refreshed = await bridge.request({ id: 2 + index, action: 'status' })
+    assert.equal(refreshed.ok, true, refreshed.error)
+    assert.equal(await fs.readFile(files.config, 'utf8'), before,
+      `status must preserve the local ${tier ?? 'missing'} tier despite the opposite token flag`)
+    assert.ok(state.calls.slice(callsBefore).every((call) => call.method === 'GET'))
+  }
+  config.service_tier = 'priority'
+  await fs.writeFile(files.config, stringify(config), 'utf8')
+  state.fastUnavailableGroups = ['auto']
+  assert.equal((await bridge.request({ id: 10, action: 'status' })).ok, true)
+  assert.equal(parse(await fs.readFile(files.config, 'utf8')).service_tier, undefined,
+    'revoking Fast capability must still clear an unsupported local preference')
   assert.equal((await bridge.close()).stderr, '')
 })
 
@@ -657,6 +696,47 @@ test('rapid group changes keep one credential and reconcile the server on every 
       .map((model) => model.slug), state.groupModels[group])
     assert.equal(await fs.readFile(path.join(env.PLUGIN_DATA, 'backups/config.original.toml'), 'utf8'), original)
   }
+  assert.equal((await bridge.close()).stderr, '')
+})
+
+test('status refresh upgrades old GPT-6.2 reasoning and Fast defaults without changing user preferences', async (t) => {
+  const { state, env, files } = await fixture(t)
+  state.models = ['gpt-6.2-sol', 'gpt-6.2-astra']
+  const bridge = bridgeClient(env)
+  t.after(() => { if (bridge.child.exitCode === null) bridge.child.kill() })
+  const login = await bridge.request({ id: 1, action: 'login' })
+  assert.equal(login.ok, true, login.error)
+  const config = parse(await fs.readFile(files.config, 'utf8'))
+  const authFile = path.join(env.CODEX_HOME, 'auth.json')
+  const auth = await fs.readFile(authFile, 'utf8')
+  const saved = JSON.parse(await fs.readFile(files.state, 'utf8'))
+  const catalog = JSON.parse(await fs.readFile(config.model_catalog_json, 'utf8'))
+  for (const model of catalog.models) {
+    model.default_reasoning_level = 'none'
+    model.supported_reasoning_levels = []
+    model.default_service_tier = 'priority'
+  }
+  await fs.writeFile(config.model_catalog_json, JSON.stringify(catalog) + '\n', 'utf8')
+  saved.catalogHash = createHash('sha256').update(JSON.stringify(catalog) + '\n').digest('hex')
+  await fs.writeFile(files.state, JSON.stringify(saved), 'utf8')
+  config.model_reasoning_effort = 'high'
+  await fs.writeFile(files.config, stringify(config), 'utf8')
+  const before = parse(await fs.readFile(files.config, 'utf8'))
+  const refreshed = await bridge.request({ id: 2, action: 'status' })
+  assert.equal(refreshed.ok, true, refreshed.error)
+  const after = parse(await fs.readFile(files.config, 'utf8'))
+  assert.deepEqual({ ...after, model_catalog_json: before.model_catalog_json }, { ...before })
+  assert.equal(await fs.readFile(authFile, 'utf8'), auth)
+  const updated = JSON.parse(await fs.readFile(after.model_catalog_json, 'utf8'))
+  assert.deepEqual(updated.models.map(({ slug }) => slug), [...state.models].sort())
+  for (const model of updated.models) {
+    assert.equal(model.default_reasoning_level, 'medium')
+    assert.deepEqual(model.supported_reasoning_levels.map(({ effort }) => effort),
+      ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+    assert.equal(model.default_service_tier, null)
+    assert.equal(model.service_tiers[0]?.id, 'priority')
+  }
+  assert.equal(state.keys[0].fast_mode, true, 'migration must not change the confirmed Fast setting')
   assert.equal((await bridge.close()).stderr, '')
 })
 
@@ -757,7 +837,7 @@ test('native acknowledgment clears restart state only for the verified configura
   assert.equal((await bridge.request({ id: 1, action: 'login' })).ok, true)
   const config = parse(await fs.readFile(files.config, 'utf8'))
   const catalog = JSON.parse(await fs.readFile(config.model_catalog_json, 'utf8'))
-  assert.ok(catalog.models.every((model) => model.default_service_tier === 'priority'))
+  assert.ok(catalog.models.every((model) => model.default_service_tier === null))
   const saved = JSON.parse(await fs.readFile(files.state, 'utf8'))
   saved.previousKeyFingerprint = createHash('sha256').update('sk-legacy-ack-test').digest('hex')
   await fs.writeFile(files.state, JSON.stringify(saved), 'utf8')
@@ -791,11 +871,12 @@ test('native synchronization ignores model preferences but still tracks Fast and
       import { desktopNativeConfiguration } from ${JSON.stringify(moduleUrl)};
       const settings = await desktopNativeConfiguration();
       console.log(JSON.stringify({ version: settings.version, catalogVersion: settings.catalogVersion, model: settings.model,
-        fastEnabled: settings.fastEnabled }));
+        fastEnabled: settings.fastEnabled, tier: settings.modelSettings[settings.model].serviceTier }));
     `], { env, windowsHide: true, timeout: 10000 })
     return JSON.parse(stdout)
   }
   const initial = await snapshot()
+  assert.equal(initial.tier, 'priority', 'the saved Fast choice still applies without a model default')
   const config = parse(await fs.readFile(files.config, 'utf8'))
   config.service_tier = 'priority'
   await fs.writeFile(files.config, stringify(config), 'utf8')
@@ -816,12 +897,95 @@ test('native synchronization ignores model preferences but still tracks Fast and
   assert.equal(typeof initial.catalogVersion, 'string')
   assert.equal(standard.catalogVersion, initial.catalogVersion, 'Fast toggles do not change catalog capability')
   assert.equal(standard.fastEnabled, false)
+  assert.equal(standard.tier, null)
   assert.equal((await bridge.request({ id: 2, action: 'select', group: 'premium' })).ok, true)
   const grouped = await snapshot()
   assert.equal(grouped.fastEnabled, false, 'a group switch must preserve the disabled Fast setting')
   assert.notEqual(grouped.version, initial.version, 'group changes still refresh the catalog')
   assert.notEqual(grouped.catalogVersion, initial.catalogVersion)
   assert.equal((await bridge.close()).stderr, '')
+})
+
+test('price order reaches the panel and native catalog without changing user preferences', async (t) => {
+  const { state, env, files } = await fixture(t)
+  state.models.push('gpt-6.2-astra', 'gpt-free', 'gpt-unknown')
+  state.pricing = [
+    { model_name: 'gpt-5-codex', quota_type: 0, model_ratio: 1, completion_ratio: 5 },
+    { model_name: 'gpt-5', quota_type: 0, model_ratio: 1, completion_ratio: 7 },
+    { model_name: 'gpt-6.2-astra', quota_type: 0, model_ratio: 4, completion_ratio: 5 },
+    { model_name: 'gpt-free', quota_type: 1, model_price: 0 },
+  ]
+  const request = async (action) => {
+    const bridge = bridgeClient(env)
+    t.after(() => { if (bridge.child.exitCode === null) bridge.child.kill() })
+    const response = await bridge.request({ id: 1, action })
+    assert.equal((await bridge.close()).stderr, '')
+    assert.equal(response.ok, true, response.error)
+    return response.data
+  }
+  const initial = await request('login')
+  const expected = ['gpt-6.2-astra', 'gpt-5', 'gpt-5-codex', 'gpt-free', 'gpt-unknown']
+  assert.deepEqual(initial.models, expected)
+  assert.equal(initial.model, 'gpt-5-codex')
+  const config = parse(await fs.readFile(files.config, 'utf8'))
+  const auth = await fs.readFile(path.join(env.CODEX_HOME, 'auth.json'), 'utf8')
+  const catalog = JSON.parse(await fs.readFile(config.model_catalog_json, 'utf8'))
+  assert.deepEqual(catalog.models.map(({ slug }) => slug), expected)
+  assert.deepEqual(catalog.models.map(({ priority }) => priority), [0, 1, 2, 3, 4])
+
+  state.pricing[0].model_ratio = 2
+  const refreshed = await request('status')
+  assert.deepEqual(refreshed.models, ['gpt-6.2-astra', 'gpt-5-codex', 'gpt-5', 'gpt-free', 'gpt-unknown'])
+  const after = parse(await fs.readFile(files.config, 'utf8'))
+  assert.notEqual(after.model_catalog_json, config.model_catalog_json)
+  assert.deepEqual({ ...after, model_catalog_json: config.model_catalog_json }, { ...config })
+  assert.equal(await fs.readFile(path.join(env.CODEX_HOME, 'auth.json'), 'utf8'), auth)
+  assert.equal(refreshed.model, initial.model)
+  assert.equal(state.keys[0].fast_mode, true)
+})
+
+test('Fast quotes follow the relay pricing on refresh without changing the selected model or tier', async (t) => {
+  const { state, env, files } = await fixture(t)
+  state.models = ['gpt-6.2-sol', 'gpt-6.1-sol']
+  state.pricing = []
+  state.fastRates = { default_ratio: 1.5, model_ratios: { 'gpt-6.2-sol': 2 } }
+  const refresh = async (action) => {
+    const bridge = bridgeClient(env)
+    t.after(() => { if (bridge.child.exitCode === null) bridge.child.kill() })
+    const response = await bridge.request({ id: 1, action })
+    assert.equal((await bridge.close()).stderr, '')
+    assert.equal(response.ok, true, response.error)
+    const config = parse(await fs.readFile(files.config, 'utf8'))
+    const catalog = JSON.parse(await fs.readFile(config.model_catalog_json, 'utf8'))
+    const quotes = Object.fromEntries(catalog.models.map((entry) => [
+      entry.slug, entry.service_tiers.find((tier) => tier.id === 'priority')?.description,
+    ]))
+    return { config, quotes }
+  }
+  const before = await refresh('login')
+  assert.deepEqual(before.quotes, {
+    'gpt-6.1-sol': '1.5x usage when Fast is confirmed',
+    'gpt-6.2-sol': '2x usage when Fast is confirmed',
+  })
+  const authPath = path.join(env.CODEX_HOME, 'auth.json')
+  const auth = await fs.readFile(authPath, 'utf8')
+  state.fastRates = { default_ratio: 1.25, model_ratios: { 'gpt-6.2-sol': 2.25 } }
+  const after = await refresh('status')
+  assert.deepEqual(after.quotes, {
+    'gpt-6.1-sol': '1.25x usage when Fast is confirmed',
+    'gpt-6.2-sol': '2.25x usage when Fast is confirmed',
+  })
+  assert.notEqual(after.config.model_catalog_json, before.config.model_catalog_json)
+  assert.deepEqual({ ...after.config, model_catalog_json: before.config.model_catalog_json }, { ...before.config })
+  assert.equal(await fs.readFile(authPath, 'utf8'), auth)
+  assert.equal(state.keys[0].fast_mode, true)
+
+  delete state.fastRates
+  const unavailable = await refresh('status')
+  assert.deepEqual(unavailable.quotes, {
+    'gpt-6.1-sol': 'Fast usage rate unavailable',
+    'gpt-6.2-sol': 'Fast usage rate unavailable',
+  })
 })
 
 test('relay model order changes preserve configuration and the native catalog revision', async (t) => {
@@ -1011,6 +1175,7 @@ test('local password login never opens the portal and saves only the resulting r
   const options = await bridge.request({ id: 2, action: 'authOptions' })
   assert.deepEqual(options.data, { auth: {
     passwordLoginEnabled: true, registrationEnabled: true, emailVerificationEnabled: false,
+    googleLoginEnabled: false, githubLoginEnabled: false,
   } })
   const wrong = await bridge.request({ id: 3, action: 'login', username: 'demo', password: 'secret-wrong-password' })
   assert.equal(wrong.ok, false)

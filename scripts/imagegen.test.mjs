@@ -370,7 +370,7 @@ test('HTTP rejection and redirects never fall back, retry generation, or disclos
   assert.deepEqual(generations(f).map((call) => call.path), ['/v1/images/generations', '/v1/images/generations'])
 })
 
-test('logout removes image credentials and uninstall restores only unmodified owned skill content', async (t) => {
+test('logout clears credentials and reinstall backs up edits before restoring the original on uninstall', async (t) => {
   const f = await fixture(t)
   await replaceFile(f.locations.skill, 'original\n')
   const state = await f.configure()
@@ -379,12 +379,15 @@ test('logout removes image credentials and uninstall restores only unmodified ow
   assert.match(await readOptional(f.locations.skill), /yisama-managed-imagegen/)
   const changed = (await readOptional(f.locations.skill)) + '\npersonal edits\n'
   await replaceFile(f.locations.skill, changed)
-  await assert.rejects(installImagegen(f.files), /后续修改/)
   await assert.rejects(uninstallImagegen(f.files), /后续修改/)
   assert.equal(await readOptional(f.locations.skill), changed)
   assert.equal(JSON.parse(await readOptional(f.locations.snapshot)).original, 'original\n')
+  await installImagegen(f.files)
   const snapshot = JSON.parse(await readOptional(f.locations.snapshot))
-  await replaceFile(f.locations.skill, snapshot.applied)
+  assert.equal(snapshot.previous, changed)
+  assert.equal(snapshot.original, 'original\n')
+  assert.ok(snapshot.previousAt)
+  assert.ok(snapshot.appliedByBuild)
   await uninstallImagegen(f.files)
   assert.equal(await readOptional(f.locations.skill), 'original\n')
 })
@@ -542,10 +545,94 @@ test('modified owned global instructions stop removal without losing the skill o
   await replaceFile(agents, changed)
   const before = await readOptional(f.locations.config)
   await assert.rejects(uninstallImagegen(f.files), /后续修改/)
-  await assert.rejects(installImagegen(f.files), /后续修改/)
   assert.equal(await readOptional(agents), changed)
   assert.equal(await readOptional(f.locations.config), before)
+  await installImagegen(f.files)
+  const saved = JSON.parse(await readOptional(f.locations.instructions)).files.find((item) => item.target === agents)
+  assert.equal(saved.previous, changed)
+  assert.ok(saved.previousAt)
+  assert.ok(saved.appliedByBuild)
+  assert.doesNotMatch(await readOptional(agents), /Personal Image Requests/)
+  assert.equal(await readOptional(f.locations.config), before)
   assert.match(await readOptional(f.locations.skill), /yisama-managed-imagegen/)
+})
+
+test('unchanged repeated installs do not write skills, rules, or snapshots', async (t) => {
+  const f = await fixture(t)
+  await replaceFile(f.locations.skill, 'original official skill\n')
+  await installImagegen(f.files)
+  const tracked = [f.locations.skill, f.locations.snapshot, f.locations.instructions,
+    path.join(path.dirname(f.files.codexConfig), 'AGENTS.md')]
+  const before = await Promise.all(tracked.map((file) => fs.stat(file)))
+  for (let i = 0; i < 3; i++) await installImagegen(f.files, {
+    write: async () => assert.fail('a matching managed install must not write'),
+  })
+  assert.deepEqual(await Promise.all(tracked.map(async (file) => (await fs.stat(file)).mtimeMs)),
+    before.map((stat) => stat.mtimeMs))
+  assert.equal(await readOptional(path.join(path.dirname(f.files.codexConfig), '.yisama-imagegen.lock')), null)
+  assert.equal(f.calls.length, 0)
+})
+
+test('a Codex upgrade is overwritten with a backup without changing its marker or first original', async (t) => {
+  const f = await fixture(t)
+  const marker = path.join(path.dirname(f.locations.skill), '..', '.codex-system-skills.marker')
+  await replaceFile(marker, 'codex-native-v1')
+  await replaceFile(f.locations.skill, 'official first version\n')
+  await installImagegen(f.files)
+  await replaceFile(marker, 'codex-native-v2')
+  await replaceFile(f.locations.skill, 'official upgraded version\n')
+  const before = await fs.stat(marker)
+  await f.cli('install', '--repair')
+  const saved = JSON.parse(await readOptional(f.locations.snapshot))
+  assert.equal(saved.previous, 'official upgraded version\n')
+  assert.equal(saved.original, 'official first version\n')
+  assert.equal(await readOptional(f.locations.skill), saved.applied)
+  assert.equal(await readOptional(marker), 'codex-native-v2')
+  assert.equal((await fs.stat(marker)).mtimeMs, before.mtimeMs)
+  await uninstallImagegen(f.files)
+  assert.equal(await readOptional(f.locations.skill), 'official first version\n')
+})
+
+test('a missing system skill keeps a null original through reinstall and uninstall', async (t) => {
+  const f = await fixture(t)
+  await installImagegen(f.files)
+  assert.equal(JSON.parse(await readOptional(f.locations.snapshot)).original, null)
+  await fs.rm(f.locations.skill)
+  await installImagegen(f.files)
+  assert.equal(JSON.parse(await readOptional(f.locations.snapshot)).original, null)
+  await uninstallImagegen(f.files)
+  assert.equal(await readOptional(f.locations.skill), null)
+})
+
+test('invalid snapshots are retained verbatim before rebuilding managed ownership', async (t) => {
+  const f = await fixture(t)
+  const agents = path.join(path.dirname(f.files.codexConfig), 'AGENTS.md')
+  await replaceFile(f.locations.skill, 'official recovery version\n')
+  await replaceFile(agents, 'Personal recovery rules.\n')
+  for (const file of [f.locations.snapshot, f.locations.instructions]) await replaceFile(file, '{broken json')
+  await installImagegen(f.files)
+  const backups = (await fs.readdir(f.files.pluginData)).filter((name) => name.endsWith('.bak'))
+  assert.equal(backups.length, 2)
+  for (const backup of backups) assert.equal(await readOptional(path.join(f.files.pluginData, backup)), '{broken json')
+  const snapshot = JSON.parse(await readOptional(f.locations.snapshot))
+  assert.equal(snapshot.original, 'official recovery version\n')
+  await uninstallImagegen(f.files)
+  assert.equal(await readOptional(f.locations.skill), 'official recovery version\n')
+  assert.equal(await readOptional(agents), 'Personal recovery rules.\n')
+})
+
+test('concurrent CLI installs serialize ownership and keep a single original backup', async (t) => {
+  const f = await fixture(t)
+  await replaceFile(f.locations.skill, 'official concurrent original\n')
+  await Promise.all(Array.from({ length: 4 }, () => f.cli('install', '--repair')))
+  const snapshot = JSON.parse(await readOptional(f.locations.snapshot))
+  assert.equal(snapshot.original, 'official concurrent original\n')
+  assert.equal(snapshot.previous, 'official concurrent original\n')
+  const agents = await readOptional(path.join(path.dirname(f.files.codexConfig), 'AGENTS.md'))
+  assert.equal(agents.split('yisama-image-routing:begin').length, 2)
+  assert.equal(await readOptional(f.locations.skill), snapshot.applied)
+  await uninstallImagegen(f.files)
+  assert.equal(await readOptional(f.locations.skill), 'official concurrent original\n')
 })
 
 test('global instruction write failure rolls back the system skill and all managed snapshots', async (t) => {

@@ -1,8 +1,11 @@
 import fs from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { homedir } from 'node:os'
 import path from 'node:path'
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { fileURLToPath } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
 import { parse, stringify } from 'smol-toml'
 
 export const DEFAULT_ORIGIN = 'https://api.yisama.asia'
@@ -10,9 +13,13 @@ export const PROVIDER_ID = 'yisama'
 export class ConfigRecoveryError extends Error {}
 
 export function providerConfig(origin = DEFAULT_ORIGIN) {
+  const home = process.env.CODEX_HOME || path.join(homedir(), '.codex')
+  // Preserve the explicitly enabled local upload route across assistant upgrades.
+  const localTunnel = origin === DEFAULT_ORIGIN &&
+    existsSync(path.join(home, 'ops', 'us-api-tunnel', 'enabled'))
   return {
     name: 'yisama',
-    base_url: `${origin}/v1`,
+    base_url: localTunnel ? 'http://127.0.0.1:19187/v1' : `${origin}/v1`,
     wire_api: 'responses',
     requires_openai_auth: true,
   }
@@ -226,12 +233,22 @@ async function imagegenInstructionEntries(files, uninstall = false) {
   const home = path.dirname(files.codexConfig)
   const targets = ['AGENTS.md', 'AGENTS.override.md'].map((name) => path.join(home, name))
   const text = await readOptional(locations.instructions)
-  const snapshots = text === null ? [] : JSON.parse(text).files
-  if (!Array.isArray(snapshots) || snapshots.some((item) => !targets.includes(item.target)) ||
-      new Set(snapshots.map((item) => item.target)).size !== snapshots.length) {
-    throw new ConfigRecoveryError('全局生图规则备份无效，未修改个人规则。')
-  }
   const entries = []
+  const backups = []
+  let snapshots = []
+  if (text !== null) {
+    try {
+      snapshots = JSON.parse(text).files
+      if (!Array.isArray(snapshots) || snapshots.some((item) =>
+        !targets.includes(item?.target) || !validImagegenSnapshot(item) ||
+        typeof item.block !== 'string' || !item.block.includes(IMAGE_RULE_START)) ||
+        new Set(snapshots.map((item) => item.target)).size !== snapshots.length) throw new Error()
+    } catch {
+      if (uninstall) throw new ConfigRecoveryError('全局生图规则备份无效，未修改个人规则。')
+      backups.push(imagegenBackupEntry(locations.instructions, text))
+      snapshots = []
+    }
+  }
   const next = []
   for (const target of targets) {
     const current = await readOptional(target)
@@ -243,16 +260,20 @@ async function imagegenInstructionEntries(files, uninstall = false) {
       continue
     }
     let original = current
-    if (saved) {
-      if (typeof saved.block !== 'string' || !saved.block.includes(IMAGE_RULE_START)) {
-        throw new ConfigRecoveryError('全局生图规则备份无效，未修改个人规则。')
+    if (saved && current?.includes(saved.block)) original = current.replace(saved.block, '')
+    else if (!uninstall && current?.includes(IMAGE_RULE_START) && current.includes(IMAGE_RULE_END)) {
+      // Replace only our bounded routing block, retaining surrounding personal rules.
+      const prefix = saved?.block.split(IMAGE_RULE_START)[0] || ''
+      original = current.replace(/<!-- yisama-image-routing:begin -->[\s\S]*?<!-- yisama-image-routing:end -->\r?\n?/g, '')
+      if (prefix && current.slice(0, current.indexOf(IMAGE_RULE_START)).endsWith(prefix)) {
+        const start = current.indexOf(IMAGE_RULE_START) - prefix.length
+        original = original.slice(0, start) + original.slice(start + prefix.length)
       }
-      if (current === saved.applied) original = saved.original
-      else if (current?.includes(saved.block)) original = current.replace(saved.block, '')
     }
     if (original?.includes(IMAGE_RULE_START) || original?.includes(IMAGE_RULE_END)) {
       throw new ConfigRecoveryError('全局生图规则有后续修改，已保留，请先确认再安装或卸载。')
     }
+    if (original === '' && saved?.original === null) original = null
     if (uninstall) {
       if (original !== current) entries.push([target, original])
       continue
@@ -262,39 +283,116 @@ async function imagegenInstructionEntries(files, uninstall = false) {
     const block = (original?.length ? (original.endsWith('\n') ? '\n' : '\n\n') : '') +
       imagegenInstructions(files)
     const applied = (original || '') + block
-    next.push({ target, original, applied, block })
+    const record = { ...saved, target, original: saved ? saved.original : original, applied, block }
+    if (current !== applied) Object.assign(record, {
+      previous: current, previousAt: new Date().toISOString(), appliedByBuild: await imagegenBuild(),
+    })
+    next.push(record)
     if (current !== applied) entries.push([target, applied])
   }
-  entries.push([locations.instructions, uninstall ? null : JSON.stringify({ files: next }, null, 2) + '\n'])
-  return entries
+  const updated = uninstall ? null : JSON.stringify({ files: next }, null, 2) + '\n'
+  // Persist ownership before replacing a rule, and leave timestamps alone on a no-op.
+  return [...backups, ...(updated !== text ? [[locations.instructions, updated]] : []), ...entries]
 }
 
-export async function installImagegen(files, { initialize, write } = {}) {
+function validImagegenSnapshot(snapshot) {
+  return snapshot && typeof snapshot.applied === 'string' &&
+    (snapshot.original === null || typeof snapshot.original === 'string')
+}
+
+function imagegenBackupEntry(file, text) {
+  const digest = createHash('sha256').update(text).digest('hex').slice(0, 16)
+  return [`${file}.${digest}.bak`, text]
+}
+
+async function imagegenBuild() {
+  for (const name of ['release-manifest.json', 'package.json']) {
+    const text = await readOptional(fileURLToPath(new URL(`../${name}`, import.meta.url)))
+    if (text !== null) {
+      const metadata = JSON.parse(text)
+      if (metadata.buildId || metadata.version) return metadata.buildId || metadata.version
+    }
+  }
+  return 'development'
+}
+
+async function withImagegenLock(files, action) {
+  const lock = path.join(path.dirname(files.codexConfig), '.yisama-imagegen.lock')
+  await fs.mkdir(path.dirname(lock), { recursive: true })
+  const owner = `${process.pid}:${randomUUID()}`
+  const deadline = Date.now() + 10000
+  let handle
+  while (!handle) {
+    try {
+      handle = await fs.open(lock, 'wx', 0o600)
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error
+      const previous = await readOptional(lock)
+      const pid = Number(previous?.split(':')[0])
+      if (Number.isInteger(pid) && pid > 0) {
+        try { process.kill(pid, 0) } catch (cause) {
+          if (cause.code === 'ESRCH' && await readOptional(lock) === previous) {
+            await fs.rm(lock, { force: true })
+            continue
+          }
+        }
+      }
+      if (Date.now() >= deadline) throw new ConfigRecoveryError('另一个生图配置任务尚未结束，请稍后重试。')
+      await delay(50)
+    }
+  }
+  try {
+    await handle.writeFile(owner, 'utf8')
+    return await action()
+  } finally {
+    await handle.close()
+    if (await readOptional(lock) === owner) await fs.rm(lock, { force: true })
+  }
+}
+
+export async function installImagegen(files, options = {}) {
+  return withImagegenLock(files, () => applyImagegen(files, options))
+}
+
+async function applyImagegen(files, { initialize, write } = {}) {
   const locations = imagegenPaths(files)
   let current = await readOptional(locations.skill)
   const snapshotText = await readOptional(locations.snapshot)
-  const snapshot = snapshotText === null ? null : JSON.parse(snapshotText)
-  if (snapshot && (snapshot.target !== locations.skill ||
-      (current !== null && current !== snapshot.applied))) {
-    throw new ConfigRecoveryError('系统 imagegen 有后续修改，已保留，请先确认后再重新安装生图配置。')
+  let snapshot = null
+  const entries = []
+  if (snapshotText !== null) {
+    try {
+      snapshot = JSON.parse(snapshotText)
+      if (!validImagegenSnapshot(snapshot) || snapshot.target !== locations.skill) throw new Error()
+    } catch {
+      entries.push(imagegenBackupEntry(locations.snapshot, snapshotText))
+      snapshot = null
+    }
   }
   if (initialize) {
     await initialize()
     current = await readOptional(locations.skill)
   }
   const applied = imagegenSkill(files)
-  const entries = []
-  if (current !== applied || !snapshot) {
+  if (current !== applied || !snapshot || snapshot.applied !== applied) {
     entries.push([locations.snapshot, JSON.stringify({
+      ...snapshot,
       target: locations.skill,
-      original: snapshot && current === snapshot.applied ? snapshot.original : current, applied,
-    }, null, 2) + '\n'], [locations.skill, applied])
+      original: snapshot ? snapshot.original : current, applied,
+      ...(current !== applied ? { previous: current, previousAt: new Date().toISOString() } : {}),
+      appliedByBuild: await imagegenBuild(),
+    }, null, 2) + '\n'])
   }
+  if (current !== applied) entries.push([locations.skill, applied])
   entries.push(...await imagegenInstructionEntries(files))
   await writeTransaction(entries, write)
 }
 
 export async function uninstallImagegen(files) {
+  return withImagegenLock(files, () => removeImagegen(files))
+}
+
+async function removeImagegen(files) {
   const locations = imagegenPaths(files)
   const snapshotText = await readOptional(locations.snapshot)
   const entries = [[locations.config, null]]
@@ -432,11 +530,19 @@ export async function restoreCodex(files, state) {
 
 // Match the relay's text-model Fast policy; group permission is checked separately.
 const FAST_MODEL = /^(gpt-(4o|4\.1)(-mini)?|gpt-5(\.[0-9]+)?(-mini|-codex|-codex-mini|-codex-max|-sol|-terra|-luna)?|gpt-6(\.[0-9]+)?(-sol|-astra|-luna)?|o3(-mini)?|o4-mini)(-[0-9]{4}-[0-9]{2}-[0-9]{2})?$/
+
+export function fastModePremiumRatio(rates, model) {
+  const ratio = rates?.model_ratios?.[model] ?? rates?.default_ratio
+  return Number.isFinite(ratio) && ratio >= 1 ? ratio : undefined
+}
+
 const VERIFIED_REASONING_MODELS = new Set([
   'gpt-5.6-luna', 'gpt-5.6-sol', 'gpt-5.6-terra',
   'gpt-6-astra', 'gpt-6-luna', 'gpt-6-sol',
   'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-reserve',
 ])
+// Versioned aliases in the relay's GPT-6 reasoning family share the same effort policy.
+const GPT_6_REASONING_MODEL = /^gpt-6(?:\.[0-9]+)?-(?:astra|luna|sol|terra)$/
 const VERIFIED_REASONING_LEVELS = [
   ['low', 'Fast responses with lighter reasoning'],
   ['medium', 'Balances speed and reasoning depth for everyday tasks'],
@@ -447,7 +553,7 @@ const VERIFIED_REASONING_LEVELS = [
 ]
 
 function verifiedReasoningMetadata(slug, existing) {
-  if (!VERIFIED_REASONING_MODELS.has(slug)) return existing
+  if (!VERIFIED_REASONING_MODELS.has(slug) && !GPT_6_REASONING_MODEL.test(slug)) return existing
   const levels = new Map((existing?.supported_reasoning_levels || [])
     .filter((level) => level && typeof level.effort === 'string')
     .map((level) => [level.effort, level]))
@@ -456,12 +562,13 @@ function verifiedReasoningMetadata(slug, existing) {
   }
   return {
     ...existing,
-    default_reasoning_level: existing?.default_reasoning_level || 'medium',
+    default_reasoning_level: VERIFIED_REASONING_LEVELS.some(([effort]) =>
+      effort === existing?.default_reasoning_level) ? existing.default_reasoning_level : 'medium',
     supported_reasoning_levels: VERIFIED_REASONING_LEVELS.map(([effort]) => levels.get(effort)),
   }
 }
 
-export function makeModelCatalog(models, known = [], { fast = false } = {}) {
+export function makeModelCatalog(models, known = [], { fast = false, fastRates } = {}) {
   const metadata = new Map()
   for (const model of known) {
     metadata.set(model.slug, { ...metadata.get(model.slug), ...model })
@@ -471,6 +578,7 @@ export function makeModelCatalog(models, known = [], { fast = false } = {}) {
     .map((slug, index) => {
       const existing = verifiedReasoningMetadata(slug, metadata.get(slug))
       const supportsFast = fast && FAST_MODEL.test(slug)
+      const fastRatio = supportsFast ? fastModePremiumRatio(fastRates, slug) : undefined
       return {
         default_reasoning_level: 'none', supported_reasoning_levels: [],
         shell_type: 'shell_command', additional_speed_tiers: [], availability_nux: null, upgrade: null,
@@ -486,10 +594,12 @@ export function makeModelCatalog(models, known = [], { fast = false } = {}) {
         slug, display_name: existing?.display_name || slug, description: existing?.description || slug,
         visibility: 'list', supported_in_api: true, priority: index,
         service_tiers: supportsFast ? [
-          { id: 'priority', name: 'Fast', description: 'Priority processing, 1.5x usage' },
+          { id: 'priority', name: 'Fast', description: fastRatio === undefined
+            ? 'Fast usage rate unavailable' : `${fastRatio}x usage when Fast is confirmed` },
         ] : [],
         additional_speed_tiers: supportsFast ? ['fast'] : [],
-        default_service_tier: supportsFast ? 'priority' : null,
+        // Keep capability separate from the saved, server-confirmed Fast choice.
+        default_service_tier: null,
       }
     }) }
 }

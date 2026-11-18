@@ -13,12 +13,12 @@ import { ImagegenError, runImagegen } from './imagegen.mjs'
 import {
   DEFAULT_ORIGIN, PROVIDER_ID, providerConfig, patchCodexConfig,
   readOptional, replaceFile, writeTransaction, configureCodex, restoreCodex, ConfigRecoveryError,
-  makeModelCatalog, imagegenPaths,
+  makeModelCatalog, fastModePremiumRatio, imagegenPaths,
 } from './codex-config.mjs'
 
 export { DEFAULT_ORIGIN, PROVIDER_ID, patchCodexConfig }
 export const KEY_PREFIX = 'yisama-infinite-assistant'
-const ASSISTANT_VERSION = '1.2.6'
+const ASSISTANT_VERSION = '0.2.8'
 const ASSISTANT_LICENSE_PUBLIC_KEY =
   'MCowBQYDK2VwAyEAwdYPN4l6iJ9vQDCV6FZEFPDrsAJBenNhJIeDGeMxf10='
 const ASSISTANT_LICENSE_RENEW_BEFORE = 24 * 60 * 60
@@ -68,6 +68,7 @@ function cookiesForHost(cookies, base) {
 }
 
 let desktopChallenge = null
+let desktopOAuth = null
 const desktopCache = new Map()
 const CATALOG_TTL = 30000
 const DISPLAY_TTL = 300000
@@ -110,7 +111,7 @@ async function desktopModels(apiKey, group = '') {
     cachedDesktopValue(`models:${originFromEnvironment()}:${group}:${apiKey}`, CATALOG_TTL, () => fetchModelListing(apiKey)),
     desktopTextCatalog(),
   ])
-  const models = textModels(listing.models, catalog)
+  const models = sortModelsByPrice(textModels(listing.models, catalog), catalog)
   const metadata = listing.metadata.filter((item) => models.includes(item.slug)).map((item) => {
     if (!Array.isArray(item.input_modalities) ||
       !item.input_modalities.every((value) => value === 'text' || value === 'image')) {
@@ -118,7 +119,7 @@ async function desktopModels(apiKey, group = '') {
     }
     return { ...item, input_modalities: [...new Set(item.input_modalities)] }
   })
-  return { models, metadata }
+  return { models, metadata, fastRates: catalog.fastRates }
 }
 
 function desktopDisplay() {
@@ -184,11 +185,20 @@ async function desktopAuthContext(cookies = []) {
 export async function desktopAuthOptions() {
   const context = await desktopAuthContext()
   try {
-    const { data } = await assistantAuthRequest(context, 'options', { method: 'GET' })
+    const [options, status] = await Promise.allSettled([
+      assistantAuthRequest(context, 'options', { method: 'GET' }),
+      requestApi('/status', { timeoutMs: 8000 }),
+    ])
+    const providers = desktopOAuthOptions(status.status === 'fulfilled' ? status.value.data : null)
+    if (options.status === 'rejected' && !providers.googleLoginEnabled && !providers.githubLoginEnabled) {
+      throw options.reason
+    }
+    const data = options.status === 'fulfilled' ? options.value.data : null
     return { auth: {
       passwordLoginEnabled: data?.password_login_enabled === true,
       registrationEnabled: data?.register_enabled === true,
       emailVerificationEnabled: data?.email_verification_enabled === true,
+      ...providers,
     } }
   } finally {
     await context.dispose()
@@ -402,33 +412,84 @@ function accessToken(payload) {
   return token
 }
 
-export function waitForPortalLogin(context, origin, timeout = 300000) {
+export function desktopOAuthOptions(status) {
+  const clientId = (value) => typeof value === 'string' && Boolean(value.trim())
+  let googleEndpoint = false
+  try {
+    const url = new URL(status?.oidc_authorization_endpoint)
+    googleEndpoint = url.origin === 'https://accounts.google.com' && !url.username && !url.password &&
+      ['/o/oauth2/v2/auth', '/o/oauth2/auth'].includes(url.pathname) && !url.hash
+  } catch {}
+  return {
+    githubLoginEnabled: status?.github_oauth === true && clientId(status?.github_client_id),
+    googleLoginEnabled: status?.oidc_enabled === true && clientId(status?.oidc_client_id) && googleEndpoint,
+  }
+}
+
+export function desktopOAuthAuthorization(provider, status, origin, state) {
+  const options = desktopOAuthOptions(status)
+  if (!['google', 'github'].includes(provider) ||
+    !options[provider === 'google' ? 'googleLoginEnabled' : 'githubLoginEnabled']) {
+    throw desktopAuthError('AUTH_OAUTH_UNAVAILABLE', '站点暂未开放此快捷登录方式。')
+  }
+  if (typeof state !== 'string' || state.length < 16 || state.length > 1024) {
+    throw desktopAuthError('AUTH_UNAVAILABLE', '账号服务暂时不可用，请稍后重试。')
+  }
+  const google = provider === 'google'
+  const url = new URL(google ? status.oidc_authorization_endpoint : 'https://github.com/login/oauth/authorize')
+  url.search = ''
+  url.searchParams.set('client_id', google ? status.oidc_client_id : status.github_client_id)
+  url.searchParams.set('state', state)
+  url.searchParams.set('scope', google ? 'openid profile email' : 'user:email')
+  if (google) {
+    url.searchParams.set('redirect_uri', new URL('/oauth/oidc', origin).href)
+    url.searchParams.set('response_type', 'code')
+  }
+  return { url: url.href, provider: google ? 'oidc' : 'github', state }
+}
+
+export function waitForPortalLogin(context, origin, timeout = 300000, authorization = null) {
   let cancel
   const promise = new Promise((resolve, reject) => {
+    let settled = false
     const finish = (error, payload) => {
+      if (settled) return
+      settled = true
       clearTimeout(timer)
       context.off('response', onResponse)
       context.off('close', onClose)
       if (error) reject(error)
       else resolve(payload)
     }
-    const onClose = () => finish(new UserError('登录已取消。'))
+    const canceled = () => authorization
+      ? desktopAuthError('AUTH_OAUTH_CANCELLED', '快捷登录已取消。') : new UserError('登录已取消。')
+    const onClose = () => finish(canceled())
     const onResponse = async (response) => {
       const url = new URL(response.url())
+      if (authorization && (url.pathname !== `/api/oauth/${authorization.provider}` ||
+        url.searchParams.get('state') !== authorization.state)) return
       if (url.origin !== origin || !(
         /^\/api\/user\/(login(?:\/2fa)?|passkey\/login\/finish|auth\/refresh)$/.test(url.pathname) ||
         url.pathname.startsWith('/api/oauth/')
-      ) || !response.ok()) return
+      )) return
+      if (!response.ok()) {
+        if (authorization) finish(desktopAuthError('AUTH_OAUTH_REJECTED', '快捷登录未完成，请重新尝试。'))
+        return
+      }
       try {
         const payload = await response.json()
         if (payload.success === true && typeof payload.data?.access_token === 'string' &&
           payload.data.access_token.length >= 16) finish(null, payload)
+        else if (authorization) finish(url.searchParams.get('error') === 'access_denied' ? canceled()
+          : desktopAuthError('AUTH_OAUTH_REJECTED', '快捷登录未完成，请确认该账号已在站点绑定或允许注册。'))
       } catch {
-        // Unsuccessful attempts and verification challenges stay on the official page.
+        if (authorization) finish(desktopAuthError('AUTH_OAUTH_REJECTED', '快捷登录返回无效，请重新尝试。'))
       }
     }
-    const timer = setTimeout(() => finish(new UserError('登录等待已超时，请重新登录。')), timeout)
-    cancel = () => finish(new UserError('登录已取消。'))
+    const timer = setTimeout(() => finish(authorization
+      ? desktopAuthError('AUTH_OAUTH_TIMEOUT', '快捷登录等待已超时，请重新尝试。')
+      : new UserError('登录等待已超时，请重新登录。')), timeout)
+    cancel = () => finish(canceled())
     context.on('response', onResponse)
     context.on('close', onClose)
   })
@@ -436,37 +497,136 @@ export function waitForPortalLogin(context, origin, timeout = 300000) {
   return { promise, cancel: () => cancel() }
 }
 
-export async function signInWithPortal(origin = originFromEnvironment(), { onPortalOpen } = {}) {
+export async function signInWithPortal(origin = originFromEnvironment(), {
+  onPortalOpen, authorization, signal, persistSession = true, launchBrowser = (options) => chromium.launch(options),
+} = {}) {
+  if (signal?.aborted) throw desktopAuthError('AUTH_OAUTH_CANCELLED', '快捷登录已取消。')
   onPortalOpen?.(`与官方中转站（${origin}）账号互通，请在打开的官方页面登录。`)
   const channels = process.platform === 'win32' ? ['msedge', 'chrome', undefined] : ['chrome', undefined]
   let browser
   for (const channel of channels) {
     try {
-      browser = await chromium.launch({ headless: false, channel })
+      browser = await launchBrowser({ headless: false, channel })
       break
     } catch {
       // Prefer an installed browser; fall back to Playwright Chromium if installed.
     }
   }
-  if (!browser) throw new UserError('无法打开登录窗口，请先安装 Edge 或 Chrome 浏览器。')
-  const context = await browser.newContext()
-  const pending = waitForPortalLogin(context, origin)
+  if (!browser) throw desktopAuthError('AUTH_BROWSER_UNAVAILABLE', '无法打开登录窗口，请先安装 Edge 或 Chrome 浏览器。')
+  let pending
   try {
-    const page = await context.newPage()
-    await page.goto(new URL('/sign-in', origin).href, { waitUntil: 'domcontentloaded' })
+    if (signal?.aborted) throw desktopAuthError('AUTH_OAUTH_CANCELLED', '快捷登录已取消。')
+    const context = await browser.newContext()
+    pending = waitForPortalLogin(context, origin, 300000, authorization)
+    signal?.addEventListener('abort', pending.cancel, { once: true })
+    if (signal?.aborted) pending.cancel()
+    await Promise.race([
+      (async () => {
+        const page = await context.newPage()
+        await page.goto(authorization?.url || new URL('/sign-in', origin).href, { waitUntil: 'domcontentloaded' })
+          .catch(() => { throw desktopAuthError('AUTH_CONNECTION', '暂时无法打开登录页面，请检查网络后重试。') })
+      })(),
+      pending.promise,
+    ])
     const payload = await pending.promise
+    if (signal?.aborted) throw desktopAuthError('AUTH_OAUTH_CANCELLED', '快捷登录已取消。')
     const cookies = (await context.cookies(new URL('/api/user/auth/refresh', origin).href))
       .filter((cookie) => cookie.name === 'new_api_refresh')
     const session = {
       origin, token: accessToken(payload), expiresAt: payload.data.access_expires_at,
       sessionId: payload.data.session?.sid, cookies,
     }
-    await writeJson(paths().session, session)
+    if (persistSession) await writeJson(paths().session, session)
     return session
   } finally {
-    pending.cancel()
+    if (pending) signal?.removeEventListener('abort', pending.cancel)
+    pending?.cancel()
     await browser.close()
   }
+}
+
+function cancelDesktopOAuth() {
+  desktopOAuth?.controller.abort()
+  desktopOAuth = null
+}
+
+export async function desktopOAuthStart({ provider } = {}, { openPortal = signInWithPortal } = {}) {
+  if (!['google', 'github'].includes(provider)) {
+    throw desktopAuthError('AUTH_OAUTH_UNAVAILABLE', '站点暂未开放此快捷登录方式。')
+  }
+  const origin = originFromEnvironment()
+  let status, state
+  try {
+    status = (await requestApi('/status')).data
+    // Validate availability before creating a one-use server login flow.
+    desktopOAuthAuthorization(provider, status, origin, 'availability-check')
+    const { data } = await requestApi('/oauth/state', { method: 'POST', body: {
+      provider: provider === 'google' ? 'oidc' : 'github', intent: 'login',
+    } })
+    state = typeof data === 'string' ? data : data?.flow_token
+  } catch (error) {
+    if (error instanceof UserError && error.publicCode) throw error
+    throw desktopAuthError('AUTH_CONNECTION', '暂时无法连接账号服务，请检查网络后重试。')
+  }
+  const authorization = desktopOAuthAuthorization(provider, status, origin, state)
+  cancelDesktopOAuth()
+  desktopChallenge = null
+  const flow = {
+    id: randomUUID(), origin, pluginData: paths().pluginData,
+    controller: new AbortController(), expiresAt: Date.now() + 300000,
+    result: null, error: null,
+  }
+  desktopOAuth = flow
+  flow.completion = Promise.resolve().then(() => openPortal(origin, {
+    authorization, signal: flow.controller.signal, persistSession: false,
+  })).then((session) => { flow.result = session }, (error) => { flow.error = error })
+  return { auth: { step: 'oauth', loginId: flow.id } }
+}
+
+function desktopOAuthFlow(loginId) {
+  const flow = desktopOAuth
+  if (!flow || flow.id !== loginId || flow.origin !== originFromEnvironment() ||
+    flow.pluginData !== paths().pluginData) {
+    throw desktopAuthError('AUTH_OAUTH_EXPIRED', '快捷登录已结束，请重新尝试。')
+  }
+  if (Date.now() >= flow.expiresAt) {
+    cancelDesktopOAuth()
+    throw desktopAuthError('AUTH_OAUTH_TIMEOUT', '快捷登录等待已超时，请重新尝试。')
+  }
+  return flow
+}
+
+export async function desktopOAuthStatus({ loginId } = {}) {
+  const flow = desktopOAuthFlow(loginId)
+  if (flow.error) {
+    cancelDesktopOAuth()
+    if (flow.error instanceof UserError && flow.error.publicCode) throw flow.error
+    throw desktopAuthError('AUTH_OAUTH_REJECTED', '快捷登录未完成，请重新尝试。')
+  }
+  if (!flow.result) return { auth: { step: 'oauth', loginId: flow.id } }
+  const user = (await requestApi('/user/self', { token: flow.result.token })).data
+  if (!Number.isInteger(user?.id) || user.id < 1 || typeof user?.username !== 'string') {
+    cancelDesktopOAuth()
+    throw desktopAuthError('AUTH_UNAVAILABLE', '账号服务暂时不可用，请稍后重试。')
+  }
+  if (desktopOAuth !== flow || flow.controller.signal.aborted) {
+    throw desktopAuthError('AUTH_OAUTH_CANCELLED', '快捷登录已取消。')
+  }
+  await writeJson(paths().session, flow.result)
+  cancelDesktopOAuth()
+  desktopCache.clear()
+  return {
+    ...publicState({ loggedIn: true, username: user?.display_name || user?.username,
+      message: '登录成功，正在准备可用分组和模型。' }),
+    setupPending: true,
+  }
+}
+
+export async function desktopOAuthCancel({ loginId } = {}) {
+  const flow = desktopOAuthFlow(loginId)
+  cancelDesktopOAuth()
+  await flow.completion
+  return { cancelled: true }
 }
 
 export async function authenticatedSession({ interactive = true, onPortalOpen } = {}) {
@@ -546,11 +706,19 @@ const MEDIA_MODEL = /(?:^|[-_.])(?:image|imagen|audio|tts|video|embedding|rerank
 export function classifyPricing(pricing) {
   const nonText = new Set()
   const counts = new Map()
+  const prices = new Map()
   for (const model of Array.isArray(pricing?.data) ? pricing.data : []) {
     const types = Array.isArray(model?.supported_endpoint_types) ? model.supported_endpoint_types : []
     const text = !types.some((type) => type === 'image-generation' || /video|audio|embedding|rerank/i.test(type)) &&
       !(model.quota_type === 1 && model.model_price > 0)
     if (!text && typeof model.model_name === 'string') nonText.add(model.model_name)
+    if (text && typeof model.model_name === 'string') {
+      const input = model.quota_type === 1 && model.model_price === 0 ? 0 : model.model_ratio
+      const output = input * model.completion_ratio
+      if (Number.isFinite(input) && input >= 0) {
+        prices.set(model.model_name, [input, Number.isFinite(output) && output >= 0 ? output : 0])
+      }
+    }
     for (const group of Array.isArray(model?.enable_groups) ? model.enable_groups : []) {
       const count = counts.get(group) || { text: 0, other: 0 }
       count[text ? 'text' : 'other'] += 1
@@ -559,11 +727,19 @@ export function classifyPricing(pricing) {
   }
   const mediaGroups = new Set([...counts].filter(([, count]) => count.text === 0 || count.other > count.text)
     .map(([group]) => group))
-  return { nonText, mediaGroups }
+  return { nonText, mediaGroups, prices, fastRates: pricing?.fast_mode_rates }
 }
 
 export function textModels(models, catalog = classifyPricing(null)) {
   return models.filter((id) => !catalog.nonText.has(id) && !MEDIA_MODEL.test(id))
+}
+
+export function sortModelsByPrice(models, catalog) {
+  return [...models].sort().sort((a, b) => {
+    const [inputA, outputA] = catalog.prices.get(a) ?? [-1, -1]
+    const [inputB, outputB] = catalog.prices.get(b) ?? [-1, -1]
+    return inputB - inputA || outputB - outputA
+  })
 }
 
 export function chooseGroup(requested, availableGroups) {
@@ -788,7 +964,7 @@ async function supportedReasoning(files, config, model) {
     .filter((effort) => Object.hasOwn(REASONING_LABELS, effort)))]
 }
 
-async function desktopCatalog(files, config, state, models, fast = false, relayMetadata = []) {
+async function desktopCatalog(files, config, state, models, fast, relayMetadata, fastRates) {
   const sources = [activeConfig(config).model_catalog_json]
   if (state.backups?.config) {
     const original = parse(await readOptional(state.backups.config) || '')
@@ -809,8 +985,8 @@ async function desktopCatalog(files, config, state, models, fast = false, relayM
       return rest
     }))
   }
-  // Relay response ordering alone must not create a new native catalog revision.
-  return makeModelCatalog([...models].sort(), [...metadata, ...relayMetadata], { fast })
+  // desktopModels supplies canonical price order, independent of relay response order.
+  return makeModelCatalog(models, [...metadata, ...relayMetadata], { fast, fastRates })
 }
 
 export function chooseReasoning(requested, current, supported) {
@@ -870,6 +1046,13 @@ export function walletDisplayState(user, status) {
   }
 }
 
+async function enabledFastMessage(model) {
+  const ratio = fastModePremiumRatio((await desktopTextCatalog()).fastRates, model)
+  return ratio === undefined
+    ? 'Fast：已开启（具体倍率暂不可用）'
+    : `Fast：已开启（上游确认后按 ${ratio}x 计费）`
+}
+
 async function setup(requestedGroup, requestedReasoning) {
   const files = paths()
   const previous = await readJson(files.state, {})
@@ -915,7 +1098,7 @@ async function setup(requestedGroup, requestedReasoning) {
   console.log(`当前分组：${selected.label}`)
   console.log(`当前模型：${model}`)
   showReasoningChange(reasoning, active.model_reasoning_effort)
-  console.log(internalKey.fastEnabled ? 'Fast：已开启（支持线路按 1.5x 计费）' : 'Fast：已关闭（普通模式）')
+  console.log(internalKey.fastEnabled ? await enabledFastMessage(model) : 'Fast：已关闭（普通模式）')
   console.log(`剩余额度：${formatQuota(session.user, status.data)}`)
   console.log('自定义充值：可打开官方中转站钱包')
   console.log('配置已就绪，请重启 Codex 或新建会话后使用。')
@@ -946,12 +1129,13 @@ async function showStatus() {
     auth.auth_mode === 'apikey' && typeof auth.OPENAI_API_KEY === 'string' &&
     createHash('sha256').update(auth.OPENAI_API_KEY).digest('hex') === state.keyFingerprint
   console.log(`Codex：${local ? '已配置' : '当前未使用 yisama'}`)
-  console.log(`当前模型：${active.model || config.model || '未选择'}`)
+  const model = active.model || config.model
+  console.log(`当前模型：${model || '未选择'}`)
   console.log(`思考等级：${reasoningLabel(active.model_reasoning_effort || config.model_reasoning_effort)}`)
   const fast = key.data?.status === 1 && key.data?.fast_mode === true &&
     key.data?.fast_mode_available === true && local &&
     (active.service_tier || config.service_tier) === 'fast'
-  console.log(`Fast：${fast ? '已开启（支持线路按 1.5x 计费）' : '未就绪，请重新设置'}`)
+  console.log(fast ? await enabledFastMessage(model) : 'Fast：未就绪，请重新设置')
   console.log(`剩余额度：${formatQuota(session.user, status.data)}`)
 }
 
@@ -1051,7 +1235,7 @@ export async function desktopStatus({ message, restartRequired } = {}) {
     desktopGroupInfo(session, configured ? state.group : ''), desktopDisplay(),
     current.apiKey ? desktopModels(current.apiKey, state.group) : { models: [], metadata: [] },
   ])
-  const { models, metadata } = listing
+  const { models, metadata, fastRates } = listing
   let model = configured ? current.model || publicText(state.model) : ''
   let fastAvailable = state.fastAvailable
   if (configured && models.length) {
@@ -1067,9 +1251,9 @@ export async function desktopStatus({ message, restartRequired } = {}) {
         throw new UserError('当前助手线路已变化，请重新配置。')
       }
       fastAvailable = key.fast_mode_available === true
-      fast = fastAvailable && key.fast_mode === true
+      fast = fastAvailable && current.fast
     }
-    const catalog = await desktopCatalog(files, config, state, models, fastAvailable, metadata)
+    const catalog = await desktopCatalog(files, config, state, models, fastAvailable, metadata, fastRates)
     const hash = createHash('sha256').update(JSON.stringify(catalog) + '\n').digest('hex')
     if (state.catalogHash !== hash || active.model_catalog_json !== state.catalogPath ||
       current.fast !== fast || state.fastAvailable !== fastAvailable) {
@@ -1133,20 +1317,21 @@ export async function desktopNativeConfiguration() {
   const catalogVersion = createHash('sha256').update(JSON.stringify([
     'native-model-controls-v5', state.catalogHash, state.group, state.keyFingerprint,
   ])).digest('hex')
+  const supportsFast = (model) => model.service_tiers?.some((tier) => tier.id === 'priority') === true
   return {
     catalogVersion,
     version: createHash('sha256').update(JSON.stringify([catalogVersion, current.fast])).digest('hex'),
     apiKey: current.apiKey,
     previousKeyFingerprint: state.previousKeyFingerprint,
     provider: PROVIDER_ID,
-    fastAvailable: catalog.models.some((model) => model.service_tiers?.some((tier) => tier.id === 'priority')),
+    fastAvailable: catalog.models.some(supportsFast),
     fastEnabled: current.fast,
     model: config.model,
     models: catalog.models.map((model) => model.slug),
     modelSettings: Object.fromEntries(catalog.models.map((model) => [model.slug, {
       inputModalities: model.input_modalities ?? ['text', 'image'],
-      fastAvailable: model.service_tiers?.some((tier) => tier.id === 'priority') === true,
-      serviceTier: current.fast ? model.default_service_tier ?? null : null,
+      fastAvailable: supportsFast(model),
+      serviceTier: current.fast && supportsFast(model) ? 'priority' : null,
       reasoningEfforts: model.supported_reasoning_levels?.map((level) => level.effort) || [],
       reasoningDescriptions: Object.fromEntries((model.supported_reasoning_levels || [])
         .map((level) => [level.effort, level.description]).filter(([, description]) => description)),
@@ -1188,17 +1373,7 @@ export async function desktopFastMode({ enabled, keyFingerprint } = {}) {
     (enabled && key.fast_mode_available !== true)) {
     throw new UserError('当前线路无法更改 Fast。')
   }
-  if (key.fast_mode === enabled) return { enabled }
-  if (key.fast_mode !== enabled) {
-    const updated = await requestApi('/token/?fast_mode_only=true', {
-      token: session.token, method: 'PUT', body: { id: state.keyId, fast_mode: enabled },
-    })
-    const saved = updated.data
-    if (saved?.name !== state.keyName || saved.fast_mode !== enabled || saved.user_id !== state.userId ||
-      saved.group !== state.group || saved.status !== 1) {
-      throw new UserError('服务端未确认 Fast 设置。')
-    }
-  }
+  // The native setter owns the conversation tier; the token is shared by this device.
   return { enabled }
 }
 
@@ -1248,7 +1423,7 @@ async function configureDesktop({
         keyId: canReuse ? previous.keyId : null,
         existingKey: canReuse ? current.apiKey : null,
       })
-    const { models, metadata } = await desktopModels(internalKey.key, selected.value)
+    const { models, metadata, fastRates } = await desktopModels(internalKey.key, selected.value)
     if (requestedModel && !models.includes(requestedModel)) {
       throw new UserError('该分组暂不支持此模型。')
     }
@@ -1259,7 +1434,7 @@ async function configureDesktop({
       migrateDevice ? active.model : modelByGroup[selected.value] || active.model)
     const reasoning = migrateDevice ? active.model_reasoning_effort
       : highestSupportedReasoning(await supportedReasoning(files, config, model))
-    const catalog = await desktopCatalog(files, config, previous, models, internalKey.fastAvailable, metadata)
+    const catalog = await desktopCatalog(files, config, previous, models, internalKey.fastAvailable, metadata, fastRates)
     const catalogHash = createHash('sha256').update(JSON.stringify(catalog) + '\n').digest('hex')
     const changed = !current.configured || previous.keyName !== internalKey.name ||
       previous.group !== selected.value || current.apiKey !== internalKey.key ||
@@ -1317,6 +1492,7 @@ async function configureDesktop({
 
 export async function desktopLogin({ username, password, loginId, twoFactorCode } = {}) {
   if (username === undefined && loginId === undefined) return configureDesktop({ prepareImages: true })
+  cancelDesktopOAuth()
   const origin = originFromEnvironment()
   const challenge = loginId ? desktopChallenge : null
   if (loginId && (!challenge || challenge.id !== loginId || challenge.origin !== origin ||
@@ -1383,6 +1559,7 @@ export async function desktopReconfigure() {
 }
 
 export async function desktopRestore() {
+  cancelDesktopOAuth()
   desktopChallenge = null
   desktopCache.clear()
   const files = paths()

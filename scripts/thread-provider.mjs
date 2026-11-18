@@ -2,16 +2,14 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { Duplex, Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
+import * as zlib from 'node:zlib'
 import { readOptional, replaceFile } from './codex-config.mjs'
 
 const TARGET = 'yisama'
 const MAX_HEADER = 1024 * 1024
-
-function pathKey(file) {
-  const resolved = path.resolve(file)
-  return process.platform === 'win32' ? path.toNamespacedPath(resolved).toLowerCase() : resolved
-}
+class UnsupportedThreadError extends Error {}
 
 function inside(root, relative) {
   const file = path.resolve(root, relative)
@@ -62,22 +60,137 @@ async function rolloutFiles(home) {
   return files
 }
 
+function requireZstd() {
+  if (typeof zlib.createZstdDecompress !== 'function' || typeof zlib.createZstdCompress !== 'function') {
+    throw new Error('Compressed local threads require native zstd support. Update the Node.js runtime.')
+  }
+}
+
+// Node 24.14 accepts truncated input and stops at the first frame. Track boundaries
+// with four bytes of state; native zlib decodes each frame and checks its contents.
+function decodeZstd() {
+  const decoder = zlib.createZstdDecompress()
+  const field = Buffer.alloc(4)
+  let state = 'magic', needed = 4, used = 0, skip = 0, frames = 0, completed = 0, checksum = false, reset = false
+  const write = async (bytes) => {
+    if (!bytes.length) return
+    if (reset) {
+      decoder.reset()
+      reset = false
+    }
+    await new Promise((resolve, reject) => decoder.write(bytes, (error) => error ? reject(error) : resolve()))
+  }
+  const input = new Writable({
+    write(chunk, encoding, callback) {
+      const consume = async () => {
+        let offset = 0, start = 0
+        while (offset < chunk.length) {
+          if (skip) {
+            const count = Math.min(skip, chunk.length - offset)
+            skip -= count
+            offset += count
+          } else {
+            const count = Math.min(needed - used, chunk.length - offset)
+            chunk.copy(field, used, offset, offset + count)
+            used += count
+            offset += count
+            if (used !== needed) continue
+            used = 0
+            if (state === 'magic') {
+              const magic = field.readUInt32LE()
+              if (magic === 0xfd2fb528) {
+                state = 'descriptor'
+                needed = 1
+              } else if (magic >= 0x184d2a50 && magic <= 0x184d2a5f) {
+                state = 'skippable'
+                needed = 4
+              } else {
+                throw new Error('Corrupt compressed local thread frame.')
+              }
+            } else if (state === 'descriptor') {
+              const descriptor = field[0]
+              const single = Boolean(descriptor & 32)
+              checksum = Boolean(descriptor & 4)
+              skip = (single ? 0 : 1) + [0, 1, 2, 4][descriptor & 3] +
+                [single ? 1 : 0, 2, 4, 8][descriptor >> 6]
+              state = 'block'
+              needed = 3
+            } else if (state === 'skippable') {
+              skip = field.readUInt32LE()
+              state = 'magic'
+              needed = 4
+              frames++
+            } else {
+              const block = field.readUIntLE(0, 3)
+              const type = (block >> 1) & 3
+              if (type === 3) throw new Error('Corrupt compressed local thread block.')
+              skip = type === 1 ? 1 : block >>> 3
+              if (block & 1) {
+                skip += checksum ? 4 : 0
+                state = 'magic'
+                needed = 4
+                frames++
+              }
+            }
+          }
+          if (state === 'magic' && !skip && frames > completed) {
+            await write(chunk.subarray(start, offset))
+            start = offset
+            completed = frames
+            reset = true
+          }
+        }
+        await write(chunk.subarray(start))
+      }
+      consume().then(() => callback(), callback)
+    },
+    final(callback) {
+      if (!frames || skip || used || state !== 'magic') callback(new Error('Truncated compressed local thread.'))
+      else decoder.end(callback)
+    },
+  })
+  return Duplex.from({ writable: input, readable: decoder })
+}
+
 async function readHeader(file) {
   const handle = await fs.open(file, 'r')
   try {
     const stat = await handle.stat()
-    const bytes = Buffer.alloc(Math.min(stat.size, MAX_HEADER))
-    const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0)
-    const newline = bytes.subarray(0, bytesRead).indexOf(10)
-    if (newline < 0 && stat.size > bytesRead) throw new Error('Unsupported local thread header.')
-    const end = newline < 0 ? bytesRead : newline + 1
-    const original = bytes.subarray(0, end)
+    let original
+    if (file.endsWith('.zst')) {
+      requireZstd()
+      original = Buffer.alloc(0)
+      let complete = false, oversized = false
+      await pipeline(handle.createReadStream({ autoClose: false }), decodeZstd(),
+        async (source) => {
+          for await (const chunk of source) {
+            if (complete) continue
+            const newline = chunk.indexOf(10)
+            const end = newline < 0 ? chunk.length : newline + 1
+            if (original.length + end > MAX_HEADER) {
+              oversized = true
+              complete = true
+              continue
+            }
+            original = Buffer.concat([original, chunk.subarray(0, end)])
+            complete = newline >= 0
+          }
+        })
+      if (oversized) throw new UnsupportedThreadError('Unsupported local thread header.')
+    } else {
+      const bytes = Buffer.alloc(Math.min(stat.size, MAX_HEADER))
+      const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0)
+      const newline = bytes.subarray(0, bytesRead).indexOf(10)
+      if (newline < 0 && stat.size > bytesRead) throw new UnsupportedThreadError('Unsupported local thread header.')
+      original = bytes.subarray(0, newline < 0 ? bytesRead : newline + 1)
+    }
+    const newline = original.indexOf(10)
     const text = original.toString('utf8')
     const value = JSON.parse(text.replace(/^\uFEFF/, ''))
-    if (value.type !== 'session_meta' || !value.payload ||
+    if (value?.type !== 'session_meta' || !value.payload ||
         typeof value.payload.id !== 'string' || value.payload.id === '__proto__' ||
         (value.payload.model_provider !== undefined && typeof value.payload.model_provider !== 'string')) {
-      throw new Error('Unsupported local thread metadata.')
+      throw new UnsupportedThreadError('Unsupported local thread metadata.')
     }
     return { value, original, stat, newline: text.endsWith('\r\n') ? '\r\n' : newline < 0 ? '' : '\n',
       bom: text.startsWith('\uFEFF') ? '\uFEFF' : '' }
@@ -87,10 +200,30 @@ async function readHeader(file) {
 async function replaceHeader(file, previous, bytes) {
   const temporary = `${file}.${randomUUID()}.partial`
   try {
-    await fs.writeFile(temporary, bytes, { flag: 'wx', mode: previous.stat.mode })
-    if (previous.stat.size > previous.original.length) {
-      await pipeline(createReadStream(file, { start: previous.original.length }),
-        createWriteStream(temporary, { flags: 'a' }))
+    if (file.endsWith('.zst')) {
+      requireZstd()
+      await pipeline(createReadStream(file), decodeZstd(),
+        async function* (source) {
+          let remaining = previous.original.length
+          yield bytes
+          for await (const chunk of source) {
+            const count = Math.min(remaining, chunk.length)
+            if (!chunk.subarray(0, count).equals(
+              previous.original.subarray(previous.original.length - remaining,
+                previous.original.length - remaining + count))) {
+              throw new Error('The local thread changed during migration.')
+            }
+            remaining -= count
+            if (count < chunk.length) yield chunk.subarray(count)
+          }
+          if (remaining) throw new Error('The local thread changed during migration.')
+        }, zlib.createZstdCompress(), createWriteStream(temporary, { flags: 'wx', mode: previous.stat.mode }))
+    } else {
+      await fs.writeFile(temporary, bytes, { flag: 'wx', mode: previous.stat.mode })
+      if (previous.stat.size > previous.original.length) {
+        await pipeline(createReadStream(file, { start: previous.original.length }),
+          createWriteStream(temporary, { flags: 'a' }))
+      }
     }
     const current = await fs.stat(file)
     if (current.size !== previous.stat.size || current.mtimeMs !== previous.stat.mtimeMs) {
@@ -140,17 +273,40 @@ export async function synchronizeThreadProviders({
         .map((row) => [row.id, row]))
     }
     const plans = []
-    let skipped = 0
+    const issues = { missingFiles: 0, unsupportedFiles: 0, unmatchedFiles: 0 }
+    const files = database ? [] : (await rolloutFiles(home)).map((file) => ({ file }))
+    for (const row of rows.values()) {
+      const needsIndex = migrate ? row.model_provider !== TARGET
+        : Object.hasOwn(backup.entries, row.id) && row.model_provider === TARGET
+      if (typeof row.rollout_path !== 'string') {
+        if (needsIndex) issues.unmatchedFiles++
+        continue
+      }
+      let file = row.rollout_path
+      try { await fs.lstat(file) } catch (error) {
+        if (error.code !== 'ENOENT') throw error
+        file += '.zst'
+        try { await fs.lstat(file) } catch (error) {
+          if (error.code !== 'ENOENT') throw error
+          if (needsIndex) issues.missingFiles++
+          continue
+        }
+      }
+      files.push({ file, row })
+    }
     const seen = new Set()
-    for (const file of await rolloutFiles(home)) {
-      const relative = path.relative(home, file)
+    for (const { file, row } of files) {
+      const relative = path.relative(path.toNamespacedPath(home), path.toNamespacedPath(file))
       await regularFile(home, relative)
       let header
-      try { header = await readHeader(file) } catch { skipped++; continue }
+      try { header = await readHeader(file) } catch (error) {
+        if (!(error instanceof SyntaxError || error instanceof UnsupportedThreadError)) throw error
+        issues.unsupportedFiles++
+        continue
+      }
       const id = header.value.payload.id
-      const row = rows.get(id)
-      if (row && (typeof row.rollout_path !== 'string' || pathKey(row.rollout_path) !== pathKey(file))) {
-        // The index selects the live rollout; history copies can retain the same ID.
+      if (row && row.id !== id) {
+        issues.unmatchedFiles++
         continue
       }
       if (seen.has(id)) throw new Error('Duplicate local thread identity.')
@@ -178,13 +334,13 @@ export async function synchronizeThreadProviders({
       plans.push({ file, id, header, changeHeader, changeDatabase, nextDatabaseProvider,
         bytes: Buffer.from(header.bom + JSON.stringify(value) + header.newline) })
     }
-    for (const row of rows.values()) {
-      if (!seen.has(row.id) && (migrate ? row.model_provider !== TARGET
-        : Object.hasOwn(backup.entries, row.id) && row.model_provider === TARGET)) skipped++
-    }
+    const skipped = Object.values(issues).reduce((sum, count) => sum + count, 0)
+    const result = (changed, complete) => ({
+      status: skipped ? 'partial' : complete, changed, skipped, ...(skipped ? { issues } : {}),
+    })
     if (!plans.length) {
       database?.exec('ROLLBACK')
-      return { status: skipped ? 'partial' : 'unchanged', changed: 0, skipped }
+      return result(0, 'unchanged')
     }
     // Save originals before the first mutation; rerunning also completes an interrupted migration.
     if (migrate) await writeBackup(backupFile, JSON.stringify(backup, null, 2) + '\n')
@@ -200,7 +356,7 @@ export async function synchronizeThreadProviders({
     }
     database?.exec('COMMIT')
     committed = true
-    return { status: skipped ? 'partial' : 'complete', changed: plans.length, skipped }
+    return result(plans.length, 'complete')
   } catch (error) {
     if (!committed) {
       const failures = []

@@ -214,6 +214,116 @@ test('portable Codex uses its selected executable and bundled CLI without changi
   ])
 })
 
+test('WMI restart launcher survives termination of the supervising desktop job', {
+  skip: process.platform !== 'win32' && 'Windows launcher only.',
+  timeout: 45000,
+}, async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'yisama-launcher-job-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 3 }))
+  const worker = path.join(root, 'worker with spaces.ps1')
+  const supervisor = path.join(root, 'supervisor.ps1')
+  const probe = path.join(root, 'probe.ps1')
+  await fs.writeFile(worker, `
+param([switch]$Restart, [string]$UpdateInstaller, [string]$UpdateSha256)
+$ErrorActionPreference = 'Stop'
+$root = $env:YISAMA_LAUNCH_TEST_ROOT
+$deadline = [DateTime]::UtcNow.AddSeconds(15)
+@{ pid = $PID; restart = [bool]$Restart; installer = $UpdateInstaller; sha256 = $UpdateSha256
+    codexHome = $env:CODEX_HOME; pluginData = $env:PLUGIN_DATA } | ConvertTo-Json -Compress |
+    Set-Content -LiteralPath (Join-Path $root 'started.json') -Encoding UTF8
+while (-not (Test-Path -LiteralPath (Join-Path $root 'release'))) {
+    if ([DateTime]::UtcNow -ge $deadline) { exit 9 }
+    Start-Sleep -Milliseconds 50
+}
+[IO.File]::WriteAllText((Join-Path $root 'survived'), 'independent')
+`, 'utf8')
+  await fs.writeFile(supervisor, `
+param([string]$Launcher, [string]$Root)
+$ErrorActionPreference = 'Stop'
+$ast = [Management.Automation.Language.Parser]::ParseFile($Launcher, [ref]$null, [ref]$null)
+foreach ($name in 'Quote-StartArgument', 'Start-IndependentLauncher') {
+    $definition = $ast.Find({ param($n)
+        $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name
+    }, $true)
+    Invoke-Expression $definition.Extent.Text
+}
+while (-not (Test-Path -LiteralPath (Join-Path $Root 'assigned'))) { Start-Sleep -Milliseconds 50 }
+exit (Start-IndependentLauncher -ScriptPath (Join-Path $Root 'worker with spaces.ps1') -Restart \`
+    -UpdateInstaller (Join-Path $Root 'update with spaces.exe') -UpdateSha256 ('a' * 64))
+`, 'utf8')
+  await fs.writeFile(probe, `
+param([string]$Launcher, [string]$Root)
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class LauncherJob {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    public static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool TerminateJobObject(IntPtr job, uint code);
+    [DllImport("kernel32.dll")]
+    public static extern bool CloseHandle(IntPtr handle);
+}
+'@
+$job = [LauncherJob]::CreateJobObject([IntPtr]::Zero, $null)
+if ($job -eq [IntPtr]::Zero) { throw 'Unable to create the isolated desktop job.' }
+$parent = $null
+$worker = $null
+try {
+    $parent = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList @(
+        '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File',
+        ('"' + (Join-Path $Root 'supervisor.ps1') + '"'), '-Launcher', ('"' + $Launcher + '"'),
+        '-Root', ('"' + $Root + '"')
+    ) -WindowStyle Hidden -PassThru
+    if (-not [LauncherJob]::AssignProcessToJobObject($job, $parent.Handle)) {
+        throw "Unable to assign the isolated desktop job: $([Runtime.InteropServices.Marshal]::GetLastWin32Error())"
+    }
+    [IO.File]::WriteAllText((Join-Path $Root 'assigned'), '')
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    while (-not (Test-Path -LiteralPath (Join-Path $Root 'started.json'))) {
+        if ($parent.HasExited -or [DateTime]::UtcNow -ge $deadline) { throw 'Independent worker did not start.' }
+        Start-Sleep -Milliseconds 50
+    }
+    $started = Get-Content -LiteralPath (Join-Path $Root 'started.json') -Raw | ConvertFrom-Json
+    $worker = [Diagnostics.Process]::GetProcessById([int]$started.pid)
+    $null = $worker.Handle
+    if (-not [LauncherJob]::TerminateJobObject($job, 7)) { throw 'Unable to terminate the isolated desktop job.' }
+    if (-not $parent.WaitForExit(5000)) { throw 'The supervising process survived desktop job termination.' }
+    if ($worker.HasExited) { throw 'Desktop job termination killed the independent worker.' }
+    [IO.File]::WriteAllText((Join-Path $Root 'release'), '')
+    if (-not $worker.WaitForExit(5000)) { throw 'The independent worker did not finish.' }
+    @{ parentStopped = $parent.HasExited; workerExitCode = $worker.ExitCode
+        survived = [IO.File]::ReadAllText((Join-Path $Root 'survived')); started = $started } |
+        ConvertTo-Json -Compress
+}
+finally {
+    [IO.File]::WriteAllText((Join-Path $Root 'release'), '')
+    $null = [LauncherJob]::TerminateJobObject($job, 7)
+    $null = [LauncherJob]::CloseHandle($job)
+    foreach ($process in @($parent, $worker)) {
+        if ($process) {
+            if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit() }
+            $process.Dispose()
+        }
+    }
+}
+`, 'utf8')
+  const { stdout } = await promisify(execFile)('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass',
+    '-File', probe, '-Launcher', launcher, '-Root', root], { windowsHide: true, timeout: 35000,
+    env: { ...process.env, YISAMA_LAUNCH_TEST_ROOT: root, CODEX_HOME: path.join(root, 'custom home'),
+      PLUGIN_DATA: path.join(root, 'custom data') } })
+  const result = JSON.parse(stdout.trim())
+  assert.equal(result.parentStopped, true)
+  assert.equal(result.workerExitCode, 0)
+  assert.equal(result.survived, 'independent')
+  assert.deepEqual(result.started, { pid: result.started.pid, restart: true,
+    installer: path.join(root, 'update with spaces.exe'), sha256: 'a'.repeat(64),
+    codexHome: path.join(root, 'custom home'), pluginData: path.join(root, 'custom data') })
+})
+
 // Execute the launcher's main block against disposable processes, not the user's Codex.
 const RESTART_PROBE = `
 param([string]$Launcher, [string]$Root, [string]$Node, [string]$Scenario)
@@ -311,10 +421,14 @@ function Start-CodexDesktopExecutable {
 function Confirm-LauncherAction { throw 'Unexpected interactive confirmation in isolated restart.' }
 function Show-LauncherError {
     param([string]$Message)
+    if ($Scenario -eq 'startup-missing-records' -and $Message -cne 'legacy-rollout-files-missing') {
+        throw 'The launcher replaced the specific missing-record warning.'
+    }
     $script:warningAfterReopen = $script:newProcess -and -not $script:newProcess.HasExited -and
         (Test-Path -LiteralPath $endpointFile)
 }
 function Write-Error { param([string]$Message) $script:status = 'failed' }
+function Write-Warning { param([string]$Message) }
 $main = $ast.EndBlock.Statements | Where-Object { $_ -is [Management.Automation.Language.TryStatementAst] } |
     Select-Object -Last 1
 try {
@@ -345,7 +459,8 @@ finally {
 
 for (const scenario of ['normal', 'image-failure', 'missing-executable', 'missing-assistant',
   'wallpaper-failure', 'update-launch-failure', 'update-exit-failure',
-  'startup-current', 'startup-update', 'startup-offline', 'startup-invalid-update', 'startup-local-failure']) {
+  'startup-current', 'startup-update', 'startup-offline', 'startup-invalid-update', 'startup-local-failure',
+  'startup-missing-records', 'startup-image-failure', 'startup-replaced-skill']) {
   test(`launcher restart completes or preserves the running desktop: ${scenario}`, {
     skip: process.platform !== 'win32' && 'Windows launcher only.',
     timeout: 30000,
@@ -354,6 +469,12 @@ for (const scenario of ['normal', 'image-failure', 'missing-executable', 'missin
     t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 3 }))
     await fs.writeFile(path.join(root, 'desktop.mjs'), `
 import http from 'node:http'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+if (${JSON.stringify(scenario)} === 'startup-replaced-skill') {
+  fs.writeFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'simulated-skill'), 'refreshed official')
+}
 const server = http.createServer((request, response) => response.end('{}'))
 server.listen(0, '127.0.0.1', () => {
   console.error('DevTools listening on ws://127.0.0.1:' + server.address().port + '/devtools/browser/isolated')
@@ -370,7 +491,9 @@ if (process.argv[2] === 'startup') {
   fs.writeFileSync(path.join(root, 'checked-' + mode), '')
   if (mode === 'local') {
     if (${JSON.stringify(scenario)} === 'startup-local-failure') process.exit(6)
-    console.log(JSON.stringify({ local: true, paidCalls: 0, threads: { skipped: 0 } }))
+    console.log(JSON.stringify({ local: true, paidCalls: 0,
+      threads: { skipped: ${scenario === 'startup-missing-records' ? 1 : 0} },
+      warning: 'legacy-rollout-files-missing' }))
   } else if (${JSON.stringify(scenario)} === 'startup-offline') {
     console.log(JSON.stringify({ status: 'unavailable' }))
   } else if (['startup-update', 'startup-invalid-update'].includes(${JSON.stringify(scenario)})) {
@@ -379,7 +502,14 @@ if (process.argv[2] === 'startup') {
       : createHash('sha256').update(fs.readFileSync(file)).digest('hex')
     console.log(JSON.stringify({ status: 'prepared', updateInstaller: { path: file, sha256 } }))
   } else console.log(JSON.stringify({ status: 'current' }))
-} else process.exit(${scenario === 'image-failure' ? 7 : 0})
+} else {
+  fs.appendFileSync(path.join(root, 'image-installs'), JSON.stringify(process.argv.slice(2)) + '\\n')
+  if (['image-failure', 'startup-image-failure'].includes(${JSON.stringify(scenario)})) {
+    console.error('isolated image install failure')
+    process.exit(7)
+  }
+  fs.writeFileSync(path.join(root, 'simulated-skill'), 'managed imagegen')
+}
 `, 'utf8')
     if (scenario !== 'missing-assistant') {
       await fs.writeFile(path.join(root, 'assistant.mjs'),
@@ -400,14 +530,34 @@ if (process.argv[2] === 'startup') {
       return error
     })
     const result = JSON.parse(stdout.trim())
-    if (['image-failure', 'missing-executable', 'missing-assistant'].includes(scenario)) {
+    const traces = (await fs.readdir(root)).filter((name) => /^restart-\d+\.log$/.test(name))
+    assert.equal(traces.length, scenario.startsWith('startup-') ? 0 : 1)
+    if (['missing-executable', 'missing-assistant'].includes(scenario)) {
       assert.equal(result.oldAlive, true, 'preflight failure must not close the existing Codex')
       assert.equal(result.newAlive, false)
+      const trace = await fs.readFile(path.join(root, traces[0]), 'utf8')
+      assert.match(trace, /Failed:/)
+      assert.doesNotMatch(trace, /closing the old desktop/)
     } else {
       assert.deepEqual(result, { oldAlive: false, newAlive: true, endpointMatches: true, assistantReady: true,
-        warningAfterReopen: scenario.startsWith('update-') || scenario === 'startup-local-failure',
+        warningAfterReopen: scenario.startsWith('update-') ||
+          ['startup-local-failure', 'startup-missing-records'].includes(scenario),
         localChecked: true, automaticChecked: scenario.startsWith('startup-'),
         automaticInstalled: scenario === 'startup-update' })
+      const installs = (await fs.readFile(path.join(root, 'image-installs'), 'utf8')).trim().split('\n').map(JSON.parse)
+      assert.equal(installs.length, scenario.startsWith('update-') ? 2 : 3)
+      assert.deepEqual(installs.slice(-2), [
+        ['image', 'install', '--repair'], ['image', 'install', '--repair'],
+      ])
+      if (scenario.includes('image-failure')) {
+        const log = await fs.readFile(path.join(root, 'launcher.stderr.log'), 'utf8')
+        assert.match(log, /isolated image install failure/)
+        assert.match(log, /image install --repair/)
+      } else assert.equal(await fs.readFile(path.join(root, 'simulated-skill'), 'utf8'), 'managed imagegen')
+      if (traces.length) {
+        const trace = await fs.readFile(path.join(root, traces[0]), 'utf8')
+        assert.match(trace, /Prepared[\s\S]*Old desktop stopped[\s\S]*Starting Codex[\s\S]*Desktop started pid=\d+ port=\d+[\s\S]*Assistant ready pid=\d+/)
+      }
     }
   })
 }

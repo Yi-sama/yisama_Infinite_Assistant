@@ -998,6 +998,38 @@ test('native controls reload only after a click and never queue behind a draft o
   assert.equal(await button.isHidden(), true)
 })
 
+test('Codex self-check stays hidden without an adapter error and cancels recovered confirmations', async (t) => {
+  const app = await fixture(t)
+  if (!app) return
+  const { page, commands, next, respond, open } = app
+  await respond(await next('status'), { ok: true, data: signedIn() })
+  await open(signedIn())
+  const button = page.locator('[data-testid="codex-check"]')
+  assert.equal(await button.isHidden(), true)
+  for (const status of ['pending', 'syncing', 'account-change', 'reload-required', 'reload-blocked', 'synced']) {
+    await page.evaluate((status) => window.__yisamaInfiniteAssistant.nativeStatus(status), status)
+    assert.equal(await button.isHidden(), true, status)
+  }
+  await fs.mkdir(output, { recursive: true })
+  for (const width of [1280, 280]) {
+    await page.setViewportSize({ width, height: 844 })
+    await page.locator('[data-testid="assistant-panel"]').screenshot({
+      path: path.join(output, `assistant-codex-ready-${width}.png`),
+    })
+  }
+  for (const status of ['error', 'unsupported']) {
+    await page.evaluate((status) => window.__yisamaInfiniteAssistant.nativeStatus(status), status)
+    assert.equal(await button.isVisible(), true, status)
+    await button.click()
+    assert.equal(await page.locator('[data-testid="codex-repair-confirmation"]').isVisible(), true)
+    await page.evaluate(() => window.__yisamaInfiniteAssistant.nativeStatus('synced'))
+    assert.equal(await button.isHidden(), true)
+    assert.equal(await page.locator('[data-testid="codex-check-panel"]').isHidden(), true)
+    await page.locator('[data-testid="codex-repair-confirm"]').evaluate((node) => node.click())
+  }
+  assert.equal(commands.some((entry) => entry.action === 'codexCheck' || entry.action === 'codexRepair'), false)
+})
+
 test('Codex self-check requires one brief confirmation before checking and repairing', async (t) => {
   const app = await fixture(t)
   if (!app) return
@@ -1061,6 +1093,7 @@ test('model diagnostic failures stay manual and never render model output as HTM
   const { page, commands, next, respond, open } = app
   await respond(await next('status'), { ok: true, data: signedIn() })
   await open(signedIn())
+  await page.evaluate(() => window.__yisamaInfiniteAssistant.nativeStatus('unsupported'))
   await page.locator('[data-testid="codex-check"]').click()
   await page.locator('[data-testid="codex-repair-confirm"]').click()
   await respond(await next('codexRepair'), { ok: true, data: {
@@ -1087,6 +1120,7 @@ test('self-check rejects unknown adapters and never advertises app-activation up
   const { page, next, respond, open } = app
   await respond(await next('status'), { ok: true, data: signedIn() })
   await open(signedIn())
+  await page.evaluate(() => window.__yisamaInfiniteAssistant.nativeStatus('unsupported'))
   await page.locator('[data-testid="codex-check"]').click()
   await page.locator('[data-testid="codex-repair-confirm"]').click()
   await respond(await next('codexRepair'), { ok: true, data: {
@@ -1113,7 +1147,7 @@ test('manual repair survives renderer reinjection and reports success only after
   assert.equal(await page.locator('[data-testid="codex-check"]').isDisabled(), true)
   await page.evaluate(() => window.__yisamaInfiniteAssistant.nativeStatus('synced'))
   assert.equal(await page.locator('[data-testid="codex-check-result"]').innerText(), '自检通过。')
-  assert.equal(await page.locator('[data-testid="codex-check"]').isEnabled(), true)
+  assert.equal(await page.locator('[data-testid="codex-check"]').isHidden(), true)
   assert.equal(await page.evaluate(() => window.sessionStorage.getItem('yisama-codex-self-check-v1')), null)
   assert.equal(commands.some((entry) => entry.action === 'codexCheck' || entry.action === 'codexRepair'), false)
 })
@@ -1186,7 +1220,8 @@ test('native synchronization updates subsequent turns only for assistant-owned p
     } } } } }
     const threads = {
       replace: { id: 'replace', modelProvider: 'yisama', model: 'old-model', status: { type: 'active' } },
-      keep: { id: 'keep', modelProvider: 'yisama', model: 'gemini-3-flash' },
+      keep: { id: 'keep', modelProvider: 'yisama', model: 'gemini-3-flash', status: { type: 'idle' } },
+      activeOwned: { id: 'activeOwned', modelProvider: 'yisama', model: 'gemini-3-flash', status: { type: 'active' } },
       native: { id: 'native', modelProvider: 'yisama', model: 'native-extra' },
       external: { id: 'external', modelProvider: 'personal', model: 'personal-model' },
     }
@@ -1203,7 +1238,8 @@ test('native synchronization updates subsequent turns only for assistant-owned p
         { model: 'native-extra', serviceTiers: [{ id: 'priority', name: 'Fast' }], defaultServiceTier: 'priority' },
       ], nextCursor: null }
       else if (method === 'thread/loaded/list') result = params.cursor
-        ? { data: ['external'], nextCursor: null } : { data: ['replace', 'keep', 'native'], nextCursor: 'second-page' }
+        ? { data: ['external'], nextCursor: null }
+          : { data: ['replace', 'keep', 'activeOwned', 'native'], nextCursor: 'second-page' }
       else if (method === 'thread/read') result = { thread: threads[params.threadId] }
       else if (method === 'thread/settings/update') { fixture.updates.push(params); result = {} }
       else throw new Error(`Unexpected native method: ${method}`)
@@ -1443,6 +1479,123 @@ test('refresh retries unavailable login options even when account status also fa
   await respond(await next('authOptions'), { ok: true, data: authOptions({ passwordLoginEnabled: false }) })
   assert.equal(await page.locator('[data-testid="login"]').isDisabled(), true)
   assert.match(await page.locator('[data-testid="message"]').textContent(), /暂未开放密码登录/)
+})
+
+test('Google and GitHub login follow site availability and fit desktop and narrow sidebars', async (t) => {
+  const app = await fixture(t)
+  if (!app) return
+  const { page, next, respond } = app
+  await respond(await next('status'), { ok: true, data: loggedOut })
+  const options = await next('authOptions')
+  assert.equal(await page.locator('[data-testid="oauth-buttons"]').isVisible(), false)
+  await respond(options, { ok: true, data: authOptions({
+    googleLoginEnabled: true, githubLoginEnabled: true, passwordLoginEnabled: false,
+  }) })
+  for (const provider of ['google', 'github']) {
+    assert.equal(await page.locator(`[data-testid="${provider}-login"]`).isEnabled(), true)
+  }
+  assert.equal(await page.locator('[data-testid="login"]').isDisabled(), true)
+  await fs.mkdir(output, { recursive: true })
+  for (const width of [1280, 320, 280]) {
+    await page.setViewportSize({ width, height: 800 })
+    const panel = page.locator('[data-testid="assistant-panel"]')
+    const panelBox = await panel.boundingBox()
+    for (const provider of ['google', 'github']) {
+      const button = page.locator(`[data-testid="${provider}-login"]`)
+      const box = await button.boundingBox()
+      assert.ok(box.x >= panelBox.x && box.x + box.width <= panelBox.x + panelBox.width)
+      assert.equal(await button.evaluate((node) => node.scrollWidth <= node.clientWidth), true)
+    }
+    await panel.screenshot({ path: path.join(output, `assistant-oauth-${width}.png`) })
+  }
+})
+
+test('OAuth login waits outside Codex, clears unsent secrets and prepares models after callback', async (t) => {
+  const app = await fixture(t, { width: 390, height: 844 }, { oauthPollMs: 20 })
+  if (!app) return
+  const { page, commands, next, respond } = app
+  await respond(await next('status'), { ok: true, data: loggedOut })
+  await respond(await next('authOptions'), { ok: true, data: authOptions({
+    googleLoginEnabled: true, githubLoginEnabled: true,
+  }) })
+  await page.locator('[data-testid="auth-username"]').fill('unsent-user')
+  await page.locator('[data-testid="auth-password"]').fill('unsent-password')
+  await page.locator('[data-testid="google-login"]').click()
+  const start = await next('oauthStart')
+  assert.deepEqual(Object.keys(start).sort(), ['action', 'id', 'provider', 'used'])
+  assert.equal(start.provider, 'google')
+  assert.equal(await page.locator('[data-testid="auth-password"]').inputValue(), '')
+  assert.equal(await page.locator('[data-testid="login"]').isDisabled(), true)
+  const loginId = '11111111-1111-4111-8111-111111111111'
+  const waiting = { auth: { step: 'oauth', loginId } }
+  await respond(start, { ok: true, data: waiting })
+  assert.equal(await page.evaluate(() => window.__yisamaInfiniteAssistant.snapshot().oauthPending), true)
+  assert.equal(await page.locator('[data-testid="oauth-pending"]').isVisible(), true)
+  assert.match(await page.locator('[data-testid="oauth-status"]').innerText(), /Google 登录中/)
+  const poll = await next('oauthStatus')
+  assert.equal(poll.loginId, loginId)
+  await respond(poll, { ok: true, data: waiting })
+  assert.equal(commands.filter((command) => command.action === 'login').length, 0)
+  await respond(await next('oauthStatus'), { ok: true, data: signedIn({
+    configured: false, setupPending: true, groups: [], models: [], group: '', model: '',
+  }) })
+  const setup = await next('login')
+  assert.equal(setup.username, undefined)
+  assert.equal(setup.password, undefined)
+  assert.equal(setup.loginId, undefined)
+  await respond(setup, { ok: true, data: signedIn() })
+  assert.equal(await page.evaluate(() => window.__yisamaInfiniteAssistant.snapshot().oauthPending), false)
+  assert.equal(await page.locator('[data-testid="oauth-pending"]').isVisible(), false)
+  assert.equal(await page.locator('[data-testid="logged-out"]').isHidden(), true)
+  assert.equal(await page.locator('[data-testid="username"]').innerText(), 'demo-user')
+  assert.equal(page.url(), 'http://assistant.test/')
+  assert.equal(await page.locator('iframe').count(), 0)
+  assert.doesNotMatch(JSON.stringify(await page.evaluate(() => window.__yisamaInfiniteAssistant.snapshot())),
+    /unsent-password|11111111/)
+  assert.equal(await page.evaluate(() => Object.keys(localStorage).some((key) => /oauth|password/i.test(key))), false)
+})
+
+test('OAuth cancellation and provider failures release the form without displaying private diagnostics', async (t) => {
+  const app = await fixture(t, { width: 1280, height: 800 }, { oauthPollMs: 10000 })
+  if (!app) return
+  const { page, commands, next, respond } = app
+  await respond(await next('status'), { ok: true, data: loggedOut })
+  await respond(await next('authOptions'), { ok: true, data: authOptions({ githubLoginEnabled: true }) })
+  assert.equal(await page.locator('[data-testid="google-login"]').isVisible(), false)
+  await page.locator('[data-testid="github-login"]').click()
+  const loginId = '22222222-2222-4222-8222-222222222222'
+  await respond(await next('oauthStart'), { ok: true, data: { auth: { step: 'oauth', loginId } } })
+  assert.equal(await page.locator('[data-testid="register-tab"]').isDisabled(), true)
+  await page.locator('[data-testid="oauth-cancel"]').click()
+  assert.equal((await next('oauthCancel')).loginId, loginId)
+  await respond(commands.find((command) => command.action === 'oauthCancel'), {
+    ok: true, data: { cancelled: true },
+  })
+  assert.equal(await page.locator('[data-testid="oauth-pending"]').isVisible(), false)
+  assert.match(await page.locator('[data-testid="message"]').innerText(), /已取消/)
+  assert.equal(await page.locator('[data-testid="login"]').isEnabled(), true)
+  for (const code of ['AUTH_OAUTH_TIMEOUT', 'AUTH_OAUTH_REJECTED', 'AUTH_BROWSER_UNAVAILABLE']) {
+    await page.locator('[data-testid="github-login"]').click()
+    await respond(await next('oauthStart'), { ok: false, code, error: 'Bearer sk-secret private browser log' })
+    assert.equal(await page.locator('[data-testid="github-login"]').isEnabled(), true)
+    assert.equal(await page.locator('[data-testid="login"]').isEnabled(), true)
+    assert.doesNotMatch(await page.locator('[data-testid="assistant-panel"]').innerText(), /Bearer|sk-secret|private/)
+  }
+  assert.equal(commands.filter((command) => command.action === 'oauthStatus').length, 0)
+})
+
+test('disposing the panel cancels its owned OAuth attempt and stops polling', async (t) => {
+  const app = await fixture(t, { width: 1280, height: 800 }, { oauthPollMs: 10000 })
+  if (!app) return
+  const { page, next, respond } = app
+  await respond(await next('status'), { ok: true, data: loggedOut })
+  await respond(await next('authOptions'), { ok: true, data: authOptions({ googleLoginEnabled: true }) })
+  await page.locator('[data-testid="google-login"]').click()
+  const loginId = '33333333-3333-4333-8333-333333333333'
+  await respond(await next('oauthStart'), { ok: true, data: { auth: { step: 'oauth', loginId } } })
+  await page.evaluate(() => window.__yisamaInfiniteAssistant.dispose())
+  assert.equal((await next('oauthCancel')).loginId, loginId)
+  assert.equal(await page.locator('[data-testid="assistant-panel"]').count(), 0)
 })
 
 test('inline login validates inputs, handles errors and two-factor verification without browser navigation', async (t) => {

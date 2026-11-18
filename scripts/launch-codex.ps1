@@ -53,6 +53,36 @@ function Write-LauncherFailure {
     [IO.File]::AppendAllText((Join-Path $dataRoot 'launcher.stderr.log'), "$(Get-Date -Format o) $Message$([Environment]::NewLine)", [Text.UTF8Encoding]::new($false))
 }
 
+function Invoke-ImagegenInstall {
+    param([switch]$Repair)
+    try {
+        New-Item -ItemType Directory -Force -Path $dataRoot | Out-Null
+        $arguments = @($yisamaScript, 'image', 'install')
+        if ($Repair) { $arguments += '--repair' }
+        & $runtime @arguments 2>> (Join-Path $dataRoot 'launcher.stderr.log') | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "Imagegen install exited with code $LASTEXITCODE." }
+        $script:imagegenDegraded = $false
+    }
+    catch {
+        $script:imagegenDegraded = $true
+        $message = "生图配置未完成：$($_.Exception.Message) 可手动修复：`"$runtime`" `"$yisamaScript`" image install --repair"
+        try { Write-LauncherFailure $message }
+        catch { [Console]::Error.WriteLine($message) }
+        Write-Warning '生图配置未完成，本次以无生图模式启动；详见 launcher.stderr.log'
+    }
+}
+
+function Write-RestartProgress {
+    param([string]$Message)
+    if (-not $Restart) { return }
+    try {
+        New-Item -ItemType Directory -Force -Path $dataRoot | Out-Null
+        $log = Join-Path $dataRoot "restart-$PID.log"
+        [IO.File]::AppendAllText($log, "$(Get-Date -Format o) $Message$([Environment]::NewLine)", [Text.UTF8Encoding]::new($false))
+    }
+    catch { [Console]::Error.WriteLine("Restart logging failed: $($_.Exception.Message)") }
+}
+
 function Test-CodexDesktopPath {
     param([string]$Path)
     if (-not $Path) { return $false }
@@ -165,11 +195,29 @@ function Start-IndependentLauncher {
     if ($UpdateInstaller) {
         $arguments += @('-UpdateInstaller', (Quote-StartArgument $UpdateInstaller), '-UpdateSha256', $UpdateSha256)
     }
-    # Native grandchildren leave Node's kill-on-exit job. Do not use Start-Process
-    # -Wait, which introduces process-tree job tracking of its own.
-    $launcher = Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') -ArgumentList $arguments -WindowStyle Hidden -PassThru
-    $launcher.WaitForExit()
-    return $launcher.ExitCode
+    # A normal grandchild still inherits an outer desktop job. WMI creates the
+    # worker outside that process tree before it is allowed to close Codex.
+    $startup = ([wmiclass]'Win32_ProcessStartup').CreateInstance()
+    try {
+        $startup.ShowWindow = 0
+        # Preserve custom profiles and credentials in memory, not in command arguments.
+        $startup.EnvironmentVariables = [string[]]@([Environment]::GetEnvironmentVariables().GetEnumerator() |
+            ForEach-Object { "$($_.Key)=$($_.Value)" })
+        $command = (Quote-StartArgument (Join-Path $PSHOME 'powershell.exe')) + ' ' + ($arguments -join ' ')
+        $created = ([wmiclass]'Win32_Process').Create($command, (Split-Path -Parent $ScriptPath), $startup)
+        if ($created.ReturnValue -ne 0) {
+            throw "The independent restart launcher could not start (WMI code $($created.ReturnValue)); Codex was not closed."
+        }
+        $launcher = [Diagnostics.Process]::GetProcessById([int]$created.ProcessId)
+        try {
+            # Keep an OS handle so the exit code remains available after it exits.
+            $null = $launcher.Handle
+            $launcher.WaitForExit()
+            return $launcher.ExitCode
+        }
+        finally { $launcher.Dispose() }
+    }
+    finally { $startup.Dispose() }
 }
 
 function Invoke-StartupCommand {
@@ -364,8 +412,7 @@ try {
     # Finish fallible preparation while the existing Codex is still available.
     # The update installer also prepares imagegen after replacing its files.
     if (-not $UpdateInstaller) {
-        & $runtime $yisamaScript image install | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw '生图配置未完成，原始 imagegen 备份已保留。' }
+        Invoke-ImagegenInstall
     }
     $wallpaper = Get-WallpaperLauncher
     if ($script:codexDesktop.source -eq 'portable' -and -not [string]::Equals(
@@ -374,7 +421,10 @@ try {
         $wallpaper = $null
     }
 
-    if ($Restart) { Get-CodexDesktopProcesses | Stop-Process -Force -ErrorAction SilentlyContinue }
+    if ($Restart) {
+        Write-RestartProgress "Prepared source=$($script:codexDesktop.source); closing the old desktop."
+        Get-CodexDesktopProcesses | Stop-Process -Force -ErrorAction SilentlyContinue
+    }
     if (-not (Wait-CodexDesktopExit -Seconds $codexExitTimeoutSeconds)) {
         # Closing the window can leave Codex running in the system tray.
         if (-not (Confirm-LauncherAction 'Codex 仍在后台运行（可能在右下角托盘里）。要结束它，再用 yisama 重新打开吗？')) { exit 0 }
@@ -383,6 +433,8 @@ try {
             throw 'Codex 仍在运行，无法结束。请在任务管理器里结束 Codex 后再试。'
         }
     }
+
+    Write-RestartProgress 'Old desktop stopped; preparing the replacement.'
 
     # Normal launches update before Codex starts; a repair/account restart does not download again.
     if (-not $UpdateInstaller -and -not $Restart) {
@@ -416,12 +468,12 @@ try {
     try {
         $local = Invoke-StartupCommand -Mode local
         if ($local.threads.skipped -gt 0) {
-            $startupWarning = '部分旧对话的格式尚不支持迁移，原记录已保留，请更新无限助手后重试。'
+            $startupWarning = $local.warning
         }
     }
     catch {
         Write-LauncherFailure 'Local startup check did not finish; provider backups were retained.'
-        $startupWarning = '旧对话检查未完成，已有迁移备份已保留。请关闭其他 Codex 进程后重新打开。'
+        $startupWarning = '旧对话检查未完成，已有迁移备份已保留。请检查对话索引、文件访问权限或进程占用情况。'
     }
 
     # Codex's packaged build-flavor policy uses this switch on Windows too.
@@ -433,6 +485,7 @@ try {
         $wallpaper = $null
     }
     $endpoint = $null
+    Write-RestartProgress "Starting Codex source=$($script:codexDesktop.source)."
     if ($wallpaper) {
         try {
             Start-Process -FilePath $wallpaper.FilePath -ArgumentList $wallpaper.Arguments -WindowStyle Hidden | Out-Null
@@ -472,6 +525,10 @@ try {
     }
 
     Write-EndpointFile -Endpoint $endpoint
+    # Bounded rechecks after Codex has had a chance to refresh its system skills.
+    # Repair never launches another Codex core or changes its version marker.
+    Invoke-ImagegenInstall -Repair
+    Write-RestartProgress "Desktop started pid=$($endpoint.processId) port=$($endpoint.port)."
     $readyLog = Join-Path $dataRoot ("assistant-$($endpoint.processId).stdout.log")
     $errorLog = Join-Path $dataRoot ("assistant-$($endpoint.processId).stderr.log")
     $assistant = Start-Process -FilePath $runtime -ArgumentList @((Quote-StartArgument $assistantScript), '--endpoint-file', (Quote-StartArgument $endpointFile), '--process-id', $endpoint.processId) -WorkingDirectory $appRoot -WindowStyle Hidden -RedirectStandardOutput $readyLog -RedirectStandardError $errorLog -PassThru
@@ -484,10 +541,13 @@ try {
         if ([DateTime]::UtcNow -ge $deadline) { throw "The yisama assistant did not become ready. See $errorLog." }
         Start-Sleep -Milliseconds 250
     } while ($true)
+    Write-RestartProgress "Assistant ready pid=$($assistant.Id)."
+    Invoke-ImagegenInstall -Repair
     if ($startupWarning) { Show-LauncherError $startupWarning }
 }
 catch {
     if (-not $ValidateOnly) {
+        Write-RestartProgress "Failed: $($_.Exception.Message)"
         Write-LauncherFailure $_.Exception.Message
         Show-LauncherError (Get-LauncherErrorText $_.Exception.Message)
     }

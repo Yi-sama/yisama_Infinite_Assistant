@@ -92,7 +92,7 @@ test('old installations require the installer before receiving the new launcher'
 
 test('an existing development install receives the new image and startup modules', async (t) => {
   const target = await makeInstallation(t)
-  const added = ['imagegen.mjs', 'online-update.mjs', 'startup-check.mjs', 'thread-provider.mjs']
+  const added = ['codex-diagnostics.mjs', 'imagegen.mjs', 'online-update.mjs', 'startup-check.mjs', 'thread-provider.mjs']
   for (const name of added) await fs.rm(path.join(target, 'scripts', name))
   const result = await updateLocal({ target })
   for (const name of added) {

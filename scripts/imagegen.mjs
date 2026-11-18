@@ -299,7 +299,7 @@ export async function runImagegen(files, args, {
 } = {}) {
   const [command = '--help', ...rest] = args
   if (command === '--help') {
-    log('image install | uninstall | models | model [--name ID] | generate | edit\n' +
+    log('image install [--repair] | uninstall | models | model [--name ID] | generate | edit\n' +
       'generate/edit: --prompt TEXT | --prompt-file FILE, --model ID, --size auto|WIDTHxHEIGHT, ' +
       '--quality low|medium|high|auto, --out FILE, --n 1..10, --output-format png|jpeg|webp, ' +
       '--background transparent|opaque|auto, --output-compression 0..100, ' +
@@ -307,8 +307,10 @@ export async function runImagegen(files, args, {
     return
   }
   if (command === 'install' || command === 'uninstall') {
-    if (rest.length) fail('安装生图配置不接受额外选项。')
-    await (command === 'install' ? installForDesktop(files) : uninstallImagegen(files))
+    const repair = command === 'install' && rest.length === 1 && rest[0] === '--repair'
+    if (rest.length && !repair) fail('安装生图配置仅接受 install --repair。')
+    await (command === 'uninstall' ? uninstallImagegen(files) :
+      repair ? installImagegen(files) : installForDesktop(files))
     log(command === 'install' ? '系统 imagegen 已配置为无限助手生图。' : '系统 imagegen 已恢复。')
     return
   }

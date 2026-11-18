@@ -48,6 +48,10 @@ export function installAssistantUI(options = {}) {
     registrationEnabled: false,
     passwordLoginEnabled: false,
     emailVerificationEnabled: false,
+    googleLoginEnabled: false,
+    githubLoginEnabled: false,
+    oauthLoginId: '',
+    oauthProvider: '',
     loginId: '',
     verificationRetryAt: 0,
     passwordResetRetryAt: 0,
@@ -72,6 +76,7 @@ export function installAssistantUI(options = {}) {
   let balanceRequest = null
   let dailyUpdateRequest = null
   let dailyUpdate = null
+  let oauthPollTimer = null
   let dailyUpdateAttempted = false
   let nextBalanceAt = Date.now() + 15000
   let nativeReloadRequested = false
@@ -393,6 +398,10 @@ export function installAssistantUI(options = {}) {
     ${R} .yisama-verification-row .y-button{min-height:40px;padding:0 13px;font-size:12px}
     ${R} .yisama-auth-form .y-button--wide{margin-top:4px}
     ${R} .yisama-auth-form .y-notice{margin:0}
+    ${R} .y-oauth{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+    ${R} .y-oauth .y-button{min-width:0;height:42px;padding:0 8px;border-radius:8px;white-space:normal;line-height:1.3}
+    ${R} .y-oauth-pending{display:grid;gap:10px}
+    ${R} .y-oauth-pending p{margin:0;color:var(--y-fg2);font-size:13px;line-height:1.5}
     @media (max-height:540px){${R} .y-balance{font-size:32px}${R} .y-meter{padding-bottom:12px}${R} .y-group{min-height:34px}}
     @media (prefers-reduced-motion:reduce){${R} *,${R} *:before,${R} *:after{animation:none!important;transition:none!important}}
   `
@@ -612,6 +621,22 @@ export function installAssistantUI(options = {}) {
   const registerTab = el('button', { type: 'button', role: 'tab', 'aria-selected': 'false', 'data-testid': 'register-tab' }, '注册')
   authTabs.append(loginTab, registerTab)
   const authForm = el('form', { className: 'yisama-auth-form', 'data-testid': 'auth-form' })
+  const oauthButtons = el('div', { className: 'y-oauth', hidden: '', 'data-testid': 'oauth-buttons' })
+  const googleLoginButton = el('button', {
+    type: 'button', className: 'y-button y-button--quiet', hidden: '', 'data-testid': 'google-login',
+  }, 'Google 登录')
+  const githubLoginButton = el('button', {
+    type: 'button', className: 'y-button y-button--quiet', hidden: '', 'data-testid': 'github-login',
+  }, 'GitHub 登录')
+  oauthButtons.append(googleLoginButton, githubLoginButton)
+  const oauthPending = el('section', {
+    className: 'y-oauth-pending', hidden: '', 'data-testid': 'oauth-pending',
+  })
+  const oauthPendingText = el('p', { role: 'status', 'data-testid': 'oauth-status' })
+  const oauthCancelButton = el('button', {
+    type: 'button', className: 'y-button y-button--quiet', 'data-testid': 'oauth-cancel',
+  }, '取消登录')
+  oauthPending.append(oauthPendingText, oauthCancelButton)
   const inputField = (name, label, attributes) => {
     const field = el('div', { className: 'yisama-field' })
     const id = `yisama-auth-${name}`
@@ -661,7 +686,7 @@ export function installAssistantUI(options = {}) {
   }, '返回登录')
   passwordResetForm.append(el('h2', {}, '找回密码'), passwordResetEmail.field, passwordResetCode.field,
     passwordResetPassword.field, passwordResetConfirm.field, passwordResetSubmit, passwordResetBack)
-  loggedOut.append(authIntro, authTabs, authForm, twoFactorForm, passwordResetForm)
+  loggedOut.append(authIntro, authTabs, oauthButtons, oauthPending, authForm, twoFactorForm, passwordResetForm)
   const mainView = el('section', { className: 'y-view', 'data-testid': 'main-view' })
   mainView.append(balance, fields, notice, confirmation, loggedOut, actions)
   const walletView = el('section', { className: 'y-view y-wallet', hidden: '', 'data-testid': 'wallet-page' })
@@ -1029,7 +1054,8 @@ export function installAssistantUI(options = {}) {
   }
   const render = () => {
     const quota = quotaLabel()
-    const busy = hasForegroundPending() || state.restarting || Boolean(state.nativeRepairAt)
+    const oauthWaiting = Boolean(state.oauthLoginId) || hasActivePending('oauthStart')
+    const busy = hasForegroundPending() || oauthWaiting || state.restarting || Boolean(state.nativeRepairAt)
     updateButton.disabled = busy || state.setupPending
     updateConfirmation.hidden = !state.updateOpen
     updateHeading.textContent = hasActivePending('checkUpdate') ? '正在检查更新'
@@ -1091,6 +1117,7 @@ export function installAssistantUI(options = {}) {
     const message = noticeText()
     // Logged out, the notice sits right above the submit button, where the user is looking.
     const [noticeParent, noticeBefore] = state.loggedIn ? [mainView, confirmation]
+      : oauthWaiting ? [oauthPending, oauthCancelButton]
       : state.authMode === 'reset' ? [passwordResetForm, passwordResetSubmit]
         : state.loginId ? [twoFactorForm, twoFactorButton] : [authForm, loginButton]
     if (notice.nextSibling !== noticeBefore) noticeParent.insertBefore(notice, noticeBefore)
@@ -1104,7 +1131,12 @@ export function installAssistantUI(options = {}) {
     fields.hidden = !state.loggedIn
     actions.hidden = !state.loggedIn && !state.configured
     rechargeButton.hidden = !state.loggedIn
-    nativeCheckButton.hidden = !state.configured
+    const nativeCheckNeeded = state.configured && ['error', 'unsupported'].includes(state.nativeSync)
+    if (!nativeCheckNeeded && !nativeRepairConfirmation.hidden) {
+      state.nativeCheckOpen = false
+      nativeRepairConfirmation.hidden = true
+    }
+    nativeCheckButton.hidden = !nativeCheckNeeded
     nativeCheckButton.disabled = busy || Boolean(state.nativeRepairAt)
     nativeCheckButton.textContent = hasActivePending('codexCheck') || hasActivePending('codexRepair')
       || state.nativeRepairAt ? '正在自检…' : 'Codex 自检'
@@ -1167,6 +1199,14 @@ export function installAssistantUI(options = {}) {
     authForm.hidden = secondStep || resetting
     twoFactorForm.hidden = !secondStep
     passwordResetForm.hidden = !resetting
+    oauthButtons.hidden = secondStep || resetting || !(state.googleLoginEnabled || state.githubLoginEnabled)
+    googleLoginButton.hidden = !state.googleLoginEnabled
+    githubLoginButton.hidden = !state.githubLoginEnabled
+    googleLoginButton.disabled = busy || !state.authReady
+    githubLoginButton.disabled = busy || !state.authReady
+    oauthPending.hidden = !oauthWaiting
+    oauthPendingText.textContent = `${state.oauthProvider === 'google' ? 'Google' : 'GitHub'} 登录中…`
+    oauthCancelButton.disabled = !state.oauthLoginId || hasForegroundPending()
     loginTab.setAttribute('aria-selected', String(!registering))
     registerTab.setAttribute('aria-selected', String(registering))
     loginTab.disabled = busy
@@ -1249,6 +1289,20 @@ export function installAssistantUI(options = {}) {
     passwordResetPassword.input.value = ''
     passwordResetConfirm.input.value = ''
   }
+  const clearOAuth = () => {
+    window.clearTimeout(oauthPollTimer)
+    oauthPollTimer = null
+    state.oauthLoginId = ''
+    state.oauthProvider = ''
+  }
+  const scheduleOAuthPoll = () => {
+    window.clearTimeout(oauthPollTimer)
+    if (!state.oauthLoginId || disposed) return
+    oauthPollTimer = window.setTimeout(() => {
+      if (hasForegroundPending()) scheduleOAuthPoll()
+      else request('oauthStatus', { loginId: state.oauthLoginId })
+    }, options.oauthPollMs ?? 1000)
+  }
   const failure = (entry, code) => {
     if (entry.action === 'codexCheck' || entry.action === 'codexRepair') {
       const status = code === 'CODEX_REPAIR_BLOCKED' ? 'blocked'
@@ -1270,6 +1324,9 @@ export function installAssistantUI(options = {}) {
       state.error = '注册未完成，请检查账号、密码和邮箱验证码。'
     } else if (entry.action === 'authOptions') {
       state.error = '无法连接助手登录服务，请稍后刷新。'
+    } else if (['oauthStart', 'oauthStatus', 'oauthCancel'].includes(entry.action)) {
+      clearOAuth()
+      state.error = '快捷登录未完成，请重新尝试。'
     } else if (entry.action === 'sendVerification') {
       state.error = '验证码发送失败，请检查邮箱或稍后重试。'
     } else if (entry.action === 'sendPasswordResetVerification') {
@@ -1322,8 +1379,14 @@ export function installAssistantUI(options = {}) {
       AUTH_CONNECTION: '暂时无法连接账号服务，请检查网络后重试。',
       AUTH_SESSION_LIMIT: '登录设备过多，请先退出其他设备。',
       AUTH_EXPIRED: '二次验证已过期，请重新输入账号和密码。',
+      AUTH_OAUTH_UNAVAILABLE: '站点暂未开放此快捷登录方式。',
+      AUTH_OAUTH_CANCELLED: '快捷登录已取消。',
+      AUTH_OAUTH_TIMEOUT: '快捷登录等待已超时，请重新尝试。',
+      AUTH_OAUTH_EXPIRED: '快捷登录已结束，请重新尝试。',
+      AUTH_OAUTH_REJECTED: '快捷登录未完成，请确认该账号已在站点绑定或允许注册。',
+      AUTH_BROWSER_UNAVAILABLE: '无法打开登录窗口，请先安装 Edge 或 Chrome 浏览器。',
     }
-    if (['login', 'register', 'authOptions', 'sendVerification',
+    if (['login', 'register', 'authOptions', 'oauthStart', 'oauthStatus', 'oauthCancel', 'sendVerification',
       'sendPasswordResetVerification', 'resetPassword'].includes(entry.action) && authErrors[code]) {
       state.error = authErrors[code]
       if (code === 'AUTH_EXPIRED') state.loginId = ''
@@ -1350,6 +1413,7 @@ export function installAssistantUI(options = {}) {
   const request = (action, details = {}) => {
     if (disposed || state.restarting || (action === 'status' ? hasActivePending('status')
       : hasForegroundPending() || Boolean(state.nativeRepairAt))) return null
+    if (state.oauthLoginId && !['status', 'oauthStatus', 'oauthCancel'].includes(action)) return null
     const id = ++sequence
     if (action !== 'status') foregroundVersion += 1
     const command = { id, action }
@@ -1358,6 +1422,8 @@ export function installAssistantUI(options = {}) {
     if (action === 'installUpdate' && typeof details.updateId === 'string') command.updateId = details.updateId
     if (typeof details.group === 'string' && details.group) command.group = details.group
     const authFields = action === 'login' ? ['username', 'password', 'loginId', 'twoFactorCode']
+      : action === 'oauthStart' ? ['provider']
+        : ['oauthStatus', 'oauthCancel'].includes(action) ? ['loginId']
       : action === 'register' ? ['username', 'password', 'email', 'verificationCode']
         : action === 'resetPassword' ? ['email', 'verificationCode', 'password']
           : ['sendVerification', 'sendPasswordResetVerification'].includes(action) ? ['email']
@@ -1707,7 +1773,7 @@ export function installAssistantUI(options = {}) {
     request('codexRepair', { confirmed: true })
   })
   const setAuthMode = (mode) => {
-    if (hasForegroundPending()) return
+    if (hasForegroundPending() || state.oauthLoginId) return
     state.authMode = mode
     state.loginId = ''
     state.error = ''
@@ -1718,6 +1784,20 @@ export function installAssistantUI(options = {}) {
     focusField.input.focus()
   }
   addListener(loginTab, 'click', () => setAuthMode('login'))
+  for (const [button, provider] of [[googleLoginButton, 'google'], [githubLoginButton, 'github']]) {
+    addListener(button, 'click', () => {
+      if (button.disabled || hasForegroundPending() || state.oauthLoginId) return
+      clearAuthSecrets()
+      state.oauthProvider = provider
+      state.message = ''
+      request('oauthStart', { provider })
+    })
+  }
+  addListener(oauthCancelButton, 'click', () => {
+    if (oauthCancelButton.disabled || !state.oauthLoginId) return
+    window.clearTimeout(oauthPollTimer)
+    request('oauthCancel', { loginId: state.oauthLoginId })
+  })
   addListener(registerTab, 'click', () => {
     if (state.registrationEnabled) setAuthMode('register')
   })
@@ -2028,7 +2108,8 @@ export function installAssistantUI(options = {}) {
       window.clearTimeout(entry.timer)
       const queuedPay = entry.action === 'rechargeAmount' && payAfterAmount
       if (queuedPay) payAfterAmount = false
-      if (entry.action === 'status' && (entry.id !== latestStatusId || hasForegroundPending() || entry.foregroundVersion !== foregroundVersion)) return true
+      if (entry.action === 'status' && (entry.id !== latestStatusId || hasForegroundPending() ||
+        state.oauthLoginId || entry.foregroundVersion !== foregroundVersion)) return true
       if (entry.action !== 'status' && entry.foregroundVersion !== foregroundVersion) return true
       let startSetup = false
       if (response.ok === true && response.data && typeof response.data === 'object') {
@@ -2047,7 +2128,19 @@ export function installAssistantUI(options = {}) {
           state.passwordLoginEnabled = data.auth?.passwordLoginEnabled === true
           state.registrationEnabled = data.auth?.registrationEnabled === true
           state.emailVerificationEnabled = data.auth?.emailVerificationEnabled === true
+          state.googleLoginEnabled = data.auth?.googleLoginEnabled === true
+          state.githubLoginEnabled = data.auth?.githubLoginEnabled === true
           state.message = !state.passwordLoginEnabled ? '站点暂未开放密码登录。' : ''
+        } else if (['oauthStart', 'oauthStatus'].includes(entry.action) && data.auth?.step === 'oauth') {
+          state.oauthLoginId = cleanText(data.auth.loginId, 100)
+          if (!state.oauthLoginId) failure(entry, 'AUTH_OAUTH_REJECTED')
+          else {
+            state.message = ''
+            scheduleOAuthPoll()
+          }
+        } else if (entry.action === 'oauthCancel' && data.cancelled === true) {
+          clearOAuth()
+          state.message = '快捷登录已取消。'
         } else if (entry.action === 'login' && data.auth?.step === 'twoFactor') {
           state.loginId = cleanText(data.auth.loginId, 100)
           state.message = '请完成账号的二次验证。'
@@ -2090,6 +2183,7 @@ export function installAssistantUI(options = {}) {
           }
           state.message = '订单已创建。请在 10 分钟内完成支付，超时请重新创建订单。'
         } else {
+          if (entry.action === 'oauthStatus') clearOAuth()
           applyData(data, entry.action === 'status', entry.id)
           if (['restore', 'reconfigure'].includes(entry.action) && data.restartRequired) {
             state.restarting = true
@@ -2098,7 +2192,8 @@ export function installAssistantUI(options = {}) {
             restartConfirmation.dataset.open = 'false'
           }
           if (data.configured && ['select', 'login'].includes(entry.action)) state.nativeSync = 'pending'
-          startSetup = entry.action === 'login' && !entry.setup && state.loggedIn && state.setupPending
+          startSetup = (entry.action === 'oauthStatus' || (entry.action === 'login' && !entry.setup)) &&
+            state.loggedIn && state.setupPending
           if (startSetup) state.message = '登录成功，正在准备配置。'
         }
       } else failure(entry, response.code)
@@ -2124,6 +2219,12 @@ export function installAssistantUI(options = {}) {
     },
     dispose() {
       if (disposed) return
+      if (state.oauthLoginId) {
+        safe(() => window.yisamaAssistantCommand?.(JSON.stringify({
+          id: ++sequence, action: 'oauthCancel', loginId: state.oauthLoginId,
+        }))?.catch?.(() => {}))
+      }
+      clearOAuth()
       disposed = true
       for (const entry of pending.values()) window.clearTimeout(entry.timer)
       if (balanceRequest) window.clearTimeout(balanceRequest.timer)
@@ -2144,6 +2245,7 @@ export function installAssistantUI(options = {}) {
         model: state.model, models: [...state.models], message: state.message, restartRequired: state.restartRequired,
         open: state.open, staleQuota: state.staleQuota, setupPending: state.setupPending, nativeSync: state.nativeSync,
         restarting: state.restarting,
+        oauthPending: Boolean(state.oauthLoginId) || hasActivePending('oauthStart'),
         balanceMode: state.balanceMode, pendingSettlement: state.pendingSettlement,
       }
     },

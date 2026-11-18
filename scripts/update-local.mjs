@@ -9,6 +9,7 @@ const repository = fileURLToPath(new URL('..', import.meta.url))
 
 export const UPDATE_FILES = Object.freeze([
   'scripts/codex-assistant.mjs',
+  'scripts/codex-diagnostics.mjs',
   'scripts/codex-panel.mjs',
   'scripts/codex-config.mjs',
   'scripts/desktop-bridge.mjs',
@@ -22,7 +23,7 @@ export const UPDATE_FILES = Object.freeze([
 ])
 
 const REQUIRED_TARGET_FILES = UPDATE_FILES.filter((file) =>
-  !['scripts/update-local.mjs', 'scripts/imagegen.mjs', 'scripts/online-update.mjs',
+  !['scripts/update-local.mjs', 'scripts/codex-diagnostics.mjs', 'scripts/imagegen.mjs', 'scripts/online-update.mjs',
     'scripts/startup-check.mjs', 'scripts/thread-provider.mjs'].includes(file))
 
 function inside(root, relative) {

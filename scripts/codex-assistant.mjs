@@ -9,9 +9,13 @@ import { promisify } from 'node:util'
 import { handleRequest, validateRequest } from './desktop-bridge.mjs'
 import { makeAssistantScript, REMOVE_ASSISTANT_SCRIPT } from './codex-panel.mjs'
 import { UserError, safeError, publicErrorCode, desktopNativeConfiguration, desktopNativeSynced, requestApi } from './yisama.mjs'
+import { createCodexDiagnostics, diagnosticRecord, installNativeDiagnostics } from './codex-diagnostics.mjs'
+
+export { createCodexDiagnostics }
 
 export const CODEX_PAGE = 'app://-/index.html'
 const BINDING = 'yisamaAssistantCommand'
+const DIAGNOSTIC_BINDING = 'yisamaAssistantDiagnostic'
 const ASSISTANT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 export const UPDATE_FILE = path.join(ASSISTANT_ROOT, 'update.json')
 const NATIVE_FAST_ASSET = 'app://-/assets/app-initial-*.js'
@@ -56,9 +60,15 @@ export function adaptNativeRuntimeSource(source) {
   const pending = /(\.values\.permissionRefresh\?\?)null/g
   const matches = [...source.matchAll(pending)]
   let patched = matches.length === 1 ? source.replace(pending, '$1!1') : source
-  const chunkPlacement = /read:([\w$]+)=>null!=([\w$]+)&&\2\.get\("sidebarCustomSectionsEnabled"===\1\?[\w$.]+:[\w$.]+\)/g
-  if ([...patched.matchAll(chunkPlacement)].length === 1) {
-    patched = patched.replace(chunkPlacement, (match) => match.replace('=>', '=>(') + ')??!1')
+  const placementReaders = [
+    /read:([\w$]+)=>null!=([\w$]+)&&\2\.get\(["`]sidebarCustomSectionsEnabled["`]===\1\?[\w$.]+:[\w$.]+\)/g,
+    /read:([\w$]+)=>([\w$]+)!=null&&\2\.get\(\1===["`]sidebarCustomSectionsEnabled["`]\?[\w$.]+:[\w$.]+\)/g,
+  ]
+  const placementMatches = placementReaders.flatMap((pattern) => [...patched.matchAll(pattern)])
+  if (placementMatches.length === 1) {
+    const [match] = placementMatches
+    const replacement = match[0].replace('=>', '=>(') + ')??!1'
+    patched = patched.slice(0, match.index) + replacement + patched.slice(match.index + match[0].length)
   }
   return patched + '\nwindow.__yisamaNativeRuntimeSourceReady=true;\n'
 }
@@ -158,12 +168,27 @@ function nativeFastEdits(source) {
   const [, setterHost] = uniqueMatch(setterScope, new RegExp(String.raw`\{hostId:(${n}),conversationId:${n}\}`), 'setter host')
   const [, setterMethod] = uniqueMatch(setterScope, new RegExp(String.raw`\{authMethod:(${n}),hostId:${n}\}`), 'setter auth')
 
-  return [
+  const edits = [
     [access, `let ${access[1]}=window.__yisamaNativeFast?.access(${accessHost},${accessMethod})??${access[2]}` +
       access[0].slice(`let ${access[1]}=${access[2]}`.length)],
     [setter, `serviceTierAccess:${setter[1]},serviceTierSettings:${setter[2]},` +
       `setServiceTier:window.__yisamaNativeFast?.wrap(${setterHost},${setterMethod},${setter[3]})??${setter[3]}}`],
   ]
+  // This native draft helper can otherwise paint the new tier before the setter settles.
+  const draft = [...source.matchAll(new RegExp(
+    String.raw`(${n})&&(${n}\((${n})=>\(\{\.\.\.\3,isManuallyChanged:!0,serviceTier:\{value:${n}\((${n})\)\}\}\)\));` +
+    String.raw`let\[(${n})\]=await Promise\.all\(\[((${n})\.setServiceTier\(\4,${n}\)),\1\?(${n}\(${n},\7\.hostId\)\.clearPrewarmedThreads\(\)):void 0\]\);return \5`,
+    'g',
+  ))]
+  if (draft.length === 1) {
+    const [match] = draft
+    const [, shouldUpdate, update, , , result, set, owner, clear] = match
+    edits.push([match, `let yisamaDeferDraft=${shouldUpdate}&&window.__yisamaNativeFast?.ownsSetter?.(${owner}.setServiceTier);` +
+      `${shouldUpdate}&&!yisamaDeferDraft&&${update};` +
+      `let[${result}]=await Promise.all([${set},${shouldUpdate}&&!yisamaDeferDraft?${clear}:void 0]);` +
+      `if(yisamaDeferDraft&&${result}){${update};await ${clear}}return ${result}`])
+  }
+  return edits
 }
 
 function nativeReasoningEdit(source) {
@@ -255,6 +280,7 @@ export function installNativeFast() {
   let disposed = false
   const access = { fast: true, ultrafast: false }
   const wrappers = new WeakMap()
+  const ownedSetters = new WeakSet()
   const pending = new Map()
   const nativeAuth = () => new Promise((resolve, reject) => {
     const id = `yisama-fast-auth-${crypto.randomUUID()}`
@@ -340,6 +366,7 @@ export function installNativeFast() {
         includeUltraReasoningEffort: options.includeUltraReasoningEffort || ultra }
     },
     isBusy() { return busy },
+    ownsSetter(setter) { return ownedSetters.has(setter) && Boolean(controller.access('local', 'apikey')) },
     wrap(host, method, nativeSet) {
       if (host !== 'local' || method !== 'apikey') return nativeSet
       if (wrappers.has(nativeSet)) return wrappers.get(nativeSet)
@@ -347,64 +374,29 @@ export function installNativeFast() {
         if (!controller.access(host, method)) return nativeSet(tier, source)
         if (busy || (tier !== null && tier !== 'priority')) return false
         const own = authorization
-        const previousEnabled = own.fastEnabled === true
         const enabled = tier === 'priority'
         busy = true
-        let nativeChanged = false
-        const setLocalFast = (value) => {
-          own.fastEnabled = value
-          if (authorization?.apiKey === own.apiKey) authorization.fastEnabled = value
-        }
-        const rollbackNative = async () => {
-          if (!nativeChanged) return
-          try {
-            await nativeSet(previousEnabled ? 'priority' : null, 'yisama_fast_rollback')
-            setLocalFast(previousEnabled)
-          } catch { authorization = null }
-        }
-        let nativeResult
+        const stillOwned = () => !disposed && authorization?.apiKey === own.apiKey
         try {
-          // Start the native setter now, but do not make the picker await its persistence.
-          nativeResult = nativeSet(tier, source)
-          if (nativeResult === false) throw new Error('Native Fast setting failed.')
-          nativeChanged = true
-          setLocalFast(enabled)
+          const auth = await nativeAuth()
+          if (auth.authMethod !== 'apikey' || auth.authToken !== own.apiKey || !stillOwned()) {
+            throw new Error('Fast account changed.')
+          }
+          const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(own.apiKey))
+          const fingerprint = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('')
+          if (!stillOwned()) throw new Error('Fast account changed.')
+          const response = await send(enabled, fingerprint)
+          if (response.enabled !== enabled || !stillOwned()) throw new Error('Fast account changed.')
+          // Validate first, then let native persistence finish before painting the choice.
+          if (await nativeSet(tier, source) !== true || !stillOwned()) throw new Error('Native Fast setting failed.')
+          return true
         } catch {
-          busy = false
           window.__yisamaInfiniteAssistant?.nativeStatus?.('error')
           return false
-        }
-        void (async () => {
-          let changed = false
-          let fingerprint
-          try {
-            if (await nativeResult !== true) throw new Error('Native Fast setting failed.')
-            const auth = await nativeAuth()
-            if (auth.authMethod !== 'apikey' || auth.authToken !== own.apiKey ||
-              authorization?.apiKey !== own.apiKey || disposed) {
-              authorization = null
-              throw new Error('Fast account changed.')
-            }
-            const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(own.apiKey))
-            fingerprint = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, '0')).join('')
-            const response = await send(enabled, fingerprint)
-            changed = response.enabled === enabled
-            if (response.enabled !== enabled || authorization?.apiKey !== own.apiKey || disposed) {
-              throw new Error('Fast account changed.')
-            }
-          } catch {
-            if (changed) {
-              try {
-                await send(previousEnabled, fingerprint)
-              } catch { authorization = null }
-            }
-            await rollbackNative()
-            window.__yisamaInfiniteAssistant?.nativeStatus?.('error')
-          } finally { busy = false }
-        })()
-        return true
+        } finally { busy = false }
       }
       wrappers.set(nativeSet, wrapped)
+      ownedSetters.add(wrapped)
       return wrapped
     },
     receive(response) {
@@ -461,7 +453,7 @@ export async function restartCodex(spawnChild = spawn, { installer } = {}) {
   }
   const child = spawnChild(path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'),
     args, {
-      // PowerShell hands off outside Node's kill-on-exit job before closing Codex.
+      // PowerShell brokers the restart outside the old desktop's process job.
       detached: false, stdio: 'ignore', windowsHide: true,
     })
   await once(child, 'spawn')
@@ -592,7 +584,8 @@ export async function codexRestartBlocker() {
     })
   }
   if (hasDraft()) return 'draft'
-  if (window.__yisamaInfiniteAssistant.snapshot?.().setupPending ||
+  const panel = window.__yisamaInfiniteAssistant.snapshot?.()
+  if (panel?.setupPending || panel?.oauthPending ||
     window.__yisamaNativeFast?.isBusy()) return 'busy'
   const rpc = (method, params) => new Promise((resolve, reject) => {
     const id = `yisama-restart-${crypto.randomUUID()}`
@@ -696,10 +689,12 @@ export class CdpConnection {
 
 export class AssistantTarget {
   constructor(target, request, { connectionFactory = (url, onEvent) => new CdpConnection(url, onEvent),
-    report = () => {} } = {}) {
+    report = () => {}, diagnostic = () => {} } = {}) {
     this.target = target
     this.request = request
     this.report = report
+    this.diagnostic = diagnostic
+    this.lastNativeDiagnostic = ''
     this.contexts = new Map()
     this.mainFrameId = null
     this.allowed = false
@@ -728,9 +723,18 @@ export class AssistantTarget {
       this.contexts.delete(event.params.executionContextId)
     } else if (event.method === 'Runtime.executionContextsCleared') {
       this.contexts.clear()
+      this.diagnostic({ event: 'renderer_context_cleared' })
     } else if (event.method === 'Page.frameNavigated' && !event.params.frame.parentId) {
       this.mainFrameId = event.params.frame.id
       this.allowed = event.params.frame.url === CODEX_PAGE
+    } else if (event.method === 'Runtime.bindingCalled' && event.params.name === DIAGNOSTIC_BINDING &&
+      event.params.executionContextId === this.topContext() && this.allowed && !this.disposed) {
+      try {
+        const row = diagnosticRecord(JSON.parse(event.params.payload))
+        if (row && ['renderer_attached', 'app_server_error'].includes(row.event)) this.diagnostic(row)
+      } catch {
+        // This binding accepts only the observer's small, allowlisted records.
+      }
     } else if (event.method === 'Runtime.bindingCalled' && event.params.name === BINDING &&
       event.params.executionContextId === this.topContext() && this.allowed && !this.disposed) {
       const reply = this.reply(event.params)
@@ -796,7 +800,8 @@ export class AssistantTarget {
           .some((element) => typeof element.value === 'string' && element.value.length > 0);
         return {
           open: state.open === true,
-          busy: state.setupPending === true,
+          busy: state.setupPending === true || state.oauthPending === true ||
+            window.__yisamaNativeFast?.isBusy() === true,
           unsent: hasText || Boolean(value('group-select') && value('group-select') !== state.group),
         };
       })()`,
@@ -889,6 +894,17 @@ export class AssistantTarget {
     }, { timeoutMs: 45000 })
     if (result.exceptionDetails) throw new ConnectionError('Native model synchronization failed.')
     const synced = result.result?.value
+    const nativeDiagnostic = diagnosticRecord({
+      ...synced, event: 'native_sync', rpcCode: synced?.jsonRpcCode ?? synced?.code,
+    })
+    const diagnosticKey = JSON.stringify(nativeDiagnostic && {
+      status: nativeDiagnostic.status, stage: nativeDiagnostic.stage,
+      errorCode: nativeDiagnostic.errorCode, rpcCode: nativeDiagnostic.rpcCode,
+    })
+    if (diagnosticKey !== this.lastNativeDiagnostic) {
+      this.lastNativeDiagnostic = diagnosticKey
+      this.diagnostic(nativeDiagnostic)
+    }
     if (synced?.reloadNativeFast === true || synced?.nativeControlsMissing === true) {
       if (this.disposed || !this.allowed || contextId !== this.topContext()) return { status: 'pending' }
       if (this.nativeFastReloadAttempted) {
@@ -899,7 +915,7 @@ export class AssistantTarget {
           contextId: this.topContext(), returnByValue: true,
         })
         this.report('The native model controls did not load. This Codex build may be incompatible.')
-        return { status: 'synced' }
+        return { status: 'unsupported' }
       }
       if (synced.reloadNativeFast !== true) return synced
       this.nativeFastReloadAttempted = true
@@ -924,6 +940,7 @@ export class AssistantTarget {
     this.allowed = true
     await this.connection.call('Runtime.enable')
     await this.connection.call('Runtime.addBinding', { name: BINDING })
+    await this.connection.call('Runtime.addBinding', { name: DIAGNOSTIC_BINDING })
     await this.connection.call('Fetch.enable', {
       patterns: [{ urlPattern: NATIVE_FAST_ASSET, requestStage: 'Response' },
         { urlPattern: NATIVE_I18N_ASSET, requestStage: 'Response' },
@@ -932,7 +949,7 @@ export class AssistantTarget {
         { urlPattern: NATIVE_CHUNK_ASSET, requestStage: 'Response' }],
     })
     const source = `(${installNativeStartup.toString()})(${JSON.stringify(process.env.YISAMA_CODEX_STARTED_AT)});\n` +
-      `${makeAssistantScript()}\n;(${installNativeFast.toString()})();`
+      `${makeAssistantScript()}\n;(${installNativeFast.toString()})();\n;(${installNativeDiagnostics.toString()})();`
     const restored = await this.connection.call('Page.addScriptToEvaluateOnNewDocument', { source })
     this.scriptId = restored.identifier
     const result = await this.connection.call('Runtime.evaluate', {
@@ -946,12 +963,13 @@ export class AssistantTarget {
     if (this.allowed && this.connection.socket?.readyState === WebSocket.OPEN) {
       try {
         await this.connection.call('Runtime.removeBinding', { name: BINDING })
+        await this.connection.call('Runtime.removeBinding', { name: DIAGNOSTIC_BINDING })
         await this.connection.call('Fetch.disable')
         if (this.scriptId) {
           await this.connection.call('Page.removeScriptToEvaluateOnNewDocument', { identifier: this.scriptId })
         }
         await this.connection.call('Runtime.evaluate', {
-          expression: `window.__yisamaNativeFast?.dispose();${REMOVE_ASSISTANT_SCRIPT}`,
+          expression: `window.__yisamaNativeDiagnostics?.dispose();window.__yisamaNativeFast?.dispose();${REMOVE_ASSISTANT_SCRIPT}`,
         })
       } catch {
         // Closing the app also closes its renderer connection.
@@ -971,6 +989,7 @@ export async function runAssistant({ endpointFile, processId, signal, handler = 
   connectionFactory = (url, onEvent) => new CdpConnection(url, onEvent),
   nativeConfiguration = handler === handleRequest ? desktopNativeConfiguration : async () => null,
   diagnose = diagnoseNativeControls,
+  diagnostics = null,
   onNativeSynced = nativeConfiguration === desktopNativeConfiguration ? desktopNativeSynced : async () => {} } = {}) {
   const clients = new Map()
   // Finish account changes by restarting only after the panel has received its reply.
@@ -1009,7 +1028,7 @@ export async function runAssistant({ endpointFile, processId, signal, handler = 
       const settings = await nativeConfiguration()
       const check = await client.checkNative(settings)
       let data = check
-      if (!repairing || check.canRepair) {
+      if (check.status !== 'ready' && (!repairing || check.canRepair)) {
         const diagnosis = await diagnose(settings, check, { action: command.action })
         data = { ...check, summary: diagnosis.summary,
           canRepair: check.canRepair === true && diagnosis.repair === true, billing: 'account' }
@@ -1081,7 +1100,9 @@ export async function runAssistant({ endpointFile, processId, signal, handler = 
         }
         for (const target of targets) {
           if (clients.has(target.id)) continue
-          const client = new AssistantTarget(target, request, { report, connectionFactory })
+          const client = new AssistantTarget(target, request, {
+            report, connectionFactory, diagnostic: (row) => diagnostics?.record(row),
+          })
           try {
             await client.install()
             clients.set(target.id, client)
@@ -1128,7 +1149,10 @@ export async function runAssistant({ endpointFile, processId, signal, handler = 
         }
       } catch (error) {
         const failure = connectionMessage(error)
-        if (failure !== lastFailure) report(failure)
+        if (failure !== lastFailure) {
+          diagnostics?.record({ event: 'ui_connection_error' })
+          report(failure)
+        }
         lastFailure = failure
       }
       try { await delay(pollMs, undefined, { signal }) } catch (error) {
@@ -1262,13 +1286,21 @@ export async function syncNativeModels(settings, options = {}) {
   if (fast?.isBusy()) return { status: 'pending' }
   if (!window.__codexRoot?._internalRoot?.current) return { status: 'pending' }
   const previous = window.__yisamaNativeModelSync
-  if (previous?.version === settings.version && previous.status === 'error') {
+  const retryThreads = previous?.version === settings.version && previous.status === 'error' &&
+    previous.stage === 'thread-settings'
+  const retryAuthentication = previous?.stage === 'authentication'
+  if (previous?.version === settings.version && previous.status === 'error' &&
+    ((!retryThreads && !retryAuthentication) || previous.nextCheckAt > Date.now())) {
     runtime.nativeStatus?.('error')
-    return { status: 'error' }
+    return previous
   }
   if (previous?.version === settings.version && previous.nextCheckAt > Date.now()) return { status: 'pending' }
   const rpc = (method, params) => new Promise((resolve, reject) => {
     const id = `yisama-sync-${crypto.randomUUID()}`
+    const requestError = (cause, message = 'Native request failed.') => Object.assign(new Error(message), {
+      code: cause?.code, jsonRpcCode: cause?.jsonRpcCode,
+      phase: typeof cause?.phase === 'string' ? cause.phase : method,
+    })
     const finish = (callback, value) => {
       clearTimeout(timer)
       window.removeEventListener('message', receive)
@@ -1277,21 +1309,21 @@ export async function syncNativeModels(settings, options = {}) {
     const receive = (event) => {
       const data = event.data
       if (data?.type !== 'mcp-response' || data.hostId !== 'local' || data.message?.id !== id) return
-      if (data.message.error) finish(reject, new Error('Native request failed.'))
+      if (data.message.error) finish(reject, requestError(data.message.error))
       else finish(resolve, data.message.result)
     }
-    const timer = setTimeout(() => finish(reject, new Error('Native request timed out.')), 8000)
+    const timer = setTimeout(() => finish(reject, requestError(null, 'Native request timed out.')), 8000)
     window.addEventListener('message', receive)
-    window.electronBridge.sendMessageFromView({
+    Promise.resolve().then(() => window.electronBridge.sendMessageFromView({
       type: 'mcp-request', hostId: 'local', request: { id, method, params }, priority: 'critical',
-    }).catch(() => finish(reject, new Error('Native request failed.')))
+    })).catch((cause) => finish(reject, requestError(cause)))
   })
   const finish = async () => {
     const startup = window.__yisamaNativeStartup
     if (window.__yisamaNativeAdapterUnsupported === true) {
       startup?.cancel()
       runtime.nativeStatus?.('unsupported')
-      return { status: 'synced' }
+      return { status: 'unsupported' }
     }
     if (!fast?.needsReload?.()) {
       startup?.cancel()
@@ -1309,7 +1341,7 @@ export async function syncNativeModels(settings, options = {}) {
     }
     const hasUnsentChanges = () => {
       const panel = runtime.snapshot?.()
-      return panel?.setupPending || [...document.querySelectorAll(
+      return panel?.setupPending || panel?.oauthPending || [...document.querySelectorAll(
         '[contenteditable=true],textarea,input:not([type]),input[type=text],input[type=password],input[type=email]',
       )].some((node) => {
         if (panel?.loggedIn && node.closest?.('#yisama-infinite-assistant-ui [data-testid="logged-out"]')) return false
@@ -1334,6 +1366,7 @@ export async function syncNativeModels(settings, options = {}) {
     }
   }
   let stage = 'authentication'
+  let models = settings.models || (retryThreads ? previous.models : undefined)
   try {
     const auth = await rpc('getAuthStatus', { includeToken: true, refreshToken: false })
     if (auth?.isLoading || auth?.authMethod == null) return { status: 'pending' }
@@ -1378,13 +1411,14 @@ export async function syncNativeModels(settings, options = {}) {
     if (previous?.version === settings.version && previous.status === 'synced') {
       return await finish()
     }
-    const catalogChanged = !settings.catalogVersion || previous?.status !== 'synced' ||
-      previous.catalogVersion !== settings.catalogVersion
+    const catalogChanged = !(retryThreads && Array.isArray(previous.models)) &&
+      (!settings.catalogVersion || previous?.status !== 'synced' ||
+      previous.catalogVersion !== settings.catalogVersion)
     // Fast toggles change the native configuration revision without changing the
     // already-loaded model catalog. The native setter has already updated the
     // active thread, so do not wait on or enumerate every other session here.
-    const fastOnly = !catalogChanged && window.__yisamaNativeFastSourceReady === true &&
-      window.__yisamaNativeReasoningSourceReady === true
+    const fastOnly = !catalogChanged && !retryThreads && window.__yisamaNativeFastSourceReady === true &&
+      window.__yisamaNativeReasoningSourceReady === true && window.__yisamaNativeAdapterUnsupported !== true
     if (fastOnly) {
       window.__yisamaNativeModelSync = {
         version: settings.version, catalogVersion: settings.catalogVersion, status: 'synced',
@@ -1393,7 +1427,6 @@ export async function syncNativeModels(settings, options = {}) {
       return { status: 'synced' }
     }
     let queryClient
-    let models = settings.models
     if (catalogChanged) {
       stage = 'query-cache'
       const nodes = [{ node: window.__codexRoot?._internalRoot?.current, depth: 0 }]
@@ -1449,32 +1482,12 @@ export async function syncNativeModels(settings, options = {}) {
             !model.supportedReasoningEfforts?.some((item) => item.reasoningEffort === effort))) {
             throw new Error('Native reasoning levels did not change.')
           }
-          if (supported && (!model.serviceTiers?.some((item) => item.id === 'priority') ||
-            model.defaultServiceTier !== 'priority')) throw new Error('Native Fast tier did not change.')
+          if (supported && !model.serviceTiers?.some((item) => item.id === 'priority')) {
+            throw new Error('Native Fast tier did not change.')
+          }
           if (!supported && model.serviceTiers?.length) throw new Error('Native ordinary tier did not change.')
         }
       }
-    }
-    if (catalogChanged && settings.modelSettings && settings.provider) {
-      // A catalog change can replace stale provider threads. Fast-only changes are
-      // already persisted by the native setter and must not walk every open thread.
-      // Other providers retain their own models and settings.
-      stage = 'thread-settings'
-      let cursor = null
-      do {
-        const loaded = await rpc('thread/loaded/list', { cursor, limit: 100 })
-        for (const threadId of loaded.data) {
-          const { thread } = await rpc('thread/read', { threadId, includeTurns: false })
-          if (thread.modelProvider !== settings.provider) continue
-          // Keep a thread's model when the new group does not provide it. Replacing
-          // it with the group default makes switching back unable to recover it.
-          if (!models.includes(thread.model)) continue
-          const next = settings.modelSettings[thread.model]
-          if (!next) throw new Error('Native thread model unavailable.')
-          await rpc('thread/settings/update', { threadId, model: thread.model, serviceTier: next.serviceTier })
-        }
-        cursor = loaded.nextCursor
-      } while (cursor)
     }
     if (catalogChanged) {
       stage = 'query-refresh'
@@ -1482,16 +1495,49 @@ export async function syncNativeModels(settings, options = {}) {
         predicate: (query) => ['models', 'config', 'user-saved-config'].includes(query.queryKey[0]),
       })
     }
+    if ((catalogChanged || retryThreads) && settings.modelSettings && settings.provider) {
+      // Preserve each conversation's tier on capable models. Only clear unsupported
+      // Fast, never copy the saved default to other conversations or providers.
+      stage = 'thread-settings'
+      let cursor = null
+      do {
+        const loaded = await rpc('thread/loaded/list', { cursor, limit: 100 })
+        for (const threadId of loaded.data) {
+          const { thread } = await rpc('thread/read', { threadId, includeTurns: false })
+          if (thread.modelProvider !== settings.provider) continue
+          if (thread.status?.type !== 'idle') continue
+          // Keep a thread's model when the new group does not provide it. Replacing
+          // it with the group default makes switching back unable to recover it.
+          if (!models.includes(thread.model)) continue
+          const next = settings.modelSettings[thread.model]
+          if (!next) throw new Error('Native thread model unavailable.')
+          if (next.fastAvailable ?? Boolean(next.serviceTier)) continue
+          await rpc('thread/settings/update', { threadId, model: thread.model, serviceTier: null })
+        }
+        cursor = loaded.nextCursor
+      } while (cursor)
+    }
     window.__yisamaNativeModelSync = {
       version: settings.version, catalogVersion: settings.catalogVersion, status: 'synced',
     }
     stage = 'native-fast-readiness'
     return await finish()
-  } catch {
-    fast?.authorize(null)
-    window.__yisamaNativeModelSync = { version: settings.version, status: 'error', stage }
+  } catch (cause) {
+    const failure = { version: settings.version, status: 'error', stage }
+    for (const key of ['code', 'jsonRpcCode', 'phase']) {
+      if (['string', 'number'].includes(typeof cause?.[key])) failure[key] = cause[key]
+    }
+    // A verified catalog remains usable when one loaded thread rejects its settings.
+    // Retry only thread reconciliation after a cooldown, without logging in again.
+    if (stage === 'thread-settings') {
+      Object.assign(failure, { catalogVersion: settings.catalogVersion, models, nextCheckAt: Date.now() + 5000 })
+    } else {
+      if (stage === 'authentication') failure.nextCheckAt = Date.now() + 5000
+      fast?.authorize(null)
+    }
+    window.__yisamaNativeModelSync = failure
     runtime.nativeStatus?.('error')
-    return { status: 'error' }
+    return failure
   }
 }
 
@@ -1520,9 +1566,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       const stop = new AbortController()
       process.once('SIGINT', () => stop.abort())
       process.once('SIGTERM', () => stop.abort())
-      const result = await runAssistant({ ...options, signal: stop.signal,
-        onReady: ({ generation }) => console.log(JSON.stringify({ ready: true, processId: options.processId,
-          assistantProcessId: process.pid, generation })) })
+      const diagnostics = await createCodexDiagnostics({
+        directory: path.join(path.dirname(options.endpointFile), 'diagnostics'), desktopPid: options.processId,
+      })
+      let result
+      try {
+        result = await runAssistant({ ...options, signal: stop.signal, diagnostics,
+          onReady: ({ generation }) => console.log(JSON.stringify({ ready: true, processId: options.processId,
+            assistantProcessId: process.pid, generation })) })
+      } finally { await diagnostics.close() }
       if (result?.reload && !stop.signal.aborted) {
         await restartAssistant(args)
       }

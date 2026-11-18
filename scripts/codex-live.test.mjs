@@ -18,9 +18,9 @@ const syncNativeModels = process.env.YISAMA_TEST_BUNDLED_ASSISTANT
   ? (await import(pathToFileURL(process.env.YISAMA_TEST_BUNDLED_ASSISTANT).href)).syncNativeModels
   : sourceSyncNativeModels
 
-for (const initiallyFast of [false, true]) test(`real Codex switches groups without interrupting an answer (${initiallyFast ? 'Fast catalog at launch' : 'Fast catalog added live'})`, {
+for (const initiallyFast of [false, true]) test(`real Codex switches groups and isolates conversation Fast (${initiallyFast ? 'Fast catalog at launch' : 'Fast catalog added live'})`, {
   skip: !binary && 'Set YISAMA_CODEX_BIN for the live group test.',
-  timeout: 45000,
+  timeout: 90000,
 }, async (t) => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'yisama-live-'))
   const files = {
@@ -70,7 +70,8 @@ for (const initiallyFast of [false, true]) test(`real Codex switches groups with
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   const origin = `http://127.0.0.1:${server.address().port}`
   let apiKey = 'sk-first-test-group'
-  const initialModel = initiallyFast ? 'gpt-5.5' : 'gemini-3-flash'
+  const fastModel = 'gpt-6.2-sol'
+  const initialModel = initiallyFast ? fastModel : 'gemini-3-flash'
   const initialCatalog = makeModelCatalog([initialModel], [], { fast: initiallyFast })
   let state = await configureCodex({
     files, apiKey, origin, model: initialModel, reasoning: null,
@@ -158,7 +159,9 @@ for (const initiallyFast of [false, true]) test(`real Codex switches groups with
       model: catalog.models[0].slug, models: catalog.models.map((model) => model.slug),
       modelSettings: Object.fromEntries(catalog.models.map((model) => [model.slug, {
         fastAvailable: model.service_tiers.some((tier) => tier.id === 'priority'),
-        serviceTier: fast ? model.default_service_tier : null, effort: 'none',
+        serviceTier: fast && model.service_tiers.some((tier) => tier.id === 'priority') ? 'priority' : null,
+        effort: 'none',
+        reasoningEfforts: model.supported_reasoning_levels.map(({ effort }) => effort),
       }])) },
   })
   assert.deepEqual((await rpc('model/list', { includeHidden: true })).data.map((model) => model.model),
@@ -168,18 +171,18 @@ for (const initiallyFast of [false, true]) test(`real Codex switches groups with
   await rpc('turn/start', { threadId: first.thread.id, input: [{ type: 'text', text: 'Reply OK.' }] })
   await until(() => requests.length === 1)
   assert.equal(requests[0].auth, `Bearer ${apiKey}`)
-  const fastCatalog = makeModelCatalog(['gpt-5.5'], [], { fast: true })
+  const fastCatalog = makeModelCatalog([fastModel], [], { fast: true })
   state = await configureCodex({
-    files, state, apiKey, origin, model: 'gpt-5.5', reasoning: null,
+    files, state, apiKey, origin, model: fastModel, reasoning: null,
     fast: true, catalog: fastCatalog,
   })
   assert.equal((await synchronize('fast-group', fastCatalog)).status, 'synced')
   const fastModels = (await rpc('model/list', { includeHidden: true })).data
-  assert.deepEqual(fastModels.map((model) => model.model), ['gpt-5.5'],
+  assert.deepEqual(fastModels.map((model) => model.model), [fastModel],
     'the native picker catalog updates while the first answer is still active')
   assert.equal(fastModels[0].serviceTiers[0]?.id, 'priority')
   assert.equal(fastModels[0].serviceTiers[0]?.name, 'Fast')
-  assert.equal(fastModels[0].defaultServiceTier, 'priority')
+  assert.equal(fastModels[0].defaultServiceTier, null)
   const fastSettings = settingsUpdates.findLast((update) => update.threadId === first.thread.id)?.threadSettings || first
   assert.equal(fastSettings?.serviceTier ?? null, initiallyFast ? 'priority' : null)
   assert.equal(fastSettings?.model, initialModel,
@@ -206,7 +209,7 @@ for (const initiallyFast of [false, true]) test(`real Codex switches groups with
   const previousKeyFingerprint = createHash('sha256').update(apiKey).digest('hex')
   apiKey = 'sk-isolated-device-test'
   state = await configureCodex({
-    files, state, apiKey, origin, model: 'gpt-5.5', reasoning: null,
+    files, state, apiKey, origin, model: fastModel, reasoning: null,
     fast: true, catalog: fastCatalog,
   })
   const beforeMigration = nativeMethods.filter((method) => method === 'account/login/start').length
@@ -229,21 +232,48 @@ for (const initiallyFast of [false, true]) test(`real Codex switches groups with
   assert.equal(requests[1].body.model, initialModel,
     'the existing thread must retain its original model while the new group is active')
   // The provider retains its launch-time capabilities even after model/list refreshes.
-  // The relay enforces Fast upstream; do not mistake the picker notification for a wire-level refresh.
+  // Picker availability alone does not prove that a priority request reaches the wire.
   assert.equal(requests[1].body.service_tier, initiallyFast ? 'priority' : undefined)
   assert.equal(requests[1].auth, `Bearer ${apiKey}`,
     'an existing thread must send its next request with the isolated device credential')
   await until(async () => (await rpc('thread/read', { threadId: first.thread.id })).thread.status.type !== 'active')
   const fresh = await rpc('thread/start', { cwd: root, approvalPolicy: 'never', sandbox: 'read-only',
-    ephemeral: true, model: 'gpt-5.5', serviceTier: fastSettings.serviceTier })
+    ephemeral: true, model: fastModel, serviceTier: fastSettings.serviceTier })
   await rpc('turn/start', { threadId: fresh.thread.id,
     input: [{ type: 'text', text: 'Reply OK.' }] })
   await until(() => requests.length >= 3)
-  assert.equal(requests[2].body.model, 'gpt-5.5')
+  assert.equal(requests[2].body.model, fastModel)
   assert.equal(requests[2].auth, `Bearer ${apiKey}`)
   assert.equal(requests[2].body.service_tier, initiallyFast ? 'priority' : undefined,
     'new threads also retain launch-time provider capabilities; document the native hot-reload limitation')
   await until(async () => (await rpc('thread/read', { threadId: fresh.thread.id })).thread.status.type !== 'active')
+
+  if (!initiallyFast) {
+    await t.test('new GPT conversations send explicit Standard and priority after Fast is added live', async () => {
+      for (const serviceTier of ['default', 'priority']) {
+        const conversation = await rpc('thread/start', {
+          cwd: root, approvalPolicy: 'never', sandbox: 'read-only',
+          ephemeral: true, model: fastModel, serviceTier,
+        })
+        const before = requests.length
+        await rpc('turn/start', { threadId: conversation.thread.id,
+          input: [{ type: 'text', text: 'Reply OK.' }] })
+        await until(() => requests.length === before + 1)
+        const request = requests[before]
+        assert.equal(request.auth, `Bearer ${apiKey}`)
+        assert.equal(request.body.model, fastModel)
+        assert.equal(request.body.service_tier, serviceTier === 'priority' ? 'priority' : undefined,
+          `explicit ${serviceTier} must reach the wire correctly after Fast capability is added live ` +
+          `(native serviceTier: ${JSON.stringify(conversation.serviceTier)})`)
+        assert.equal(conversation.serviceTier, serviceTier,
+          'the new conversation must retain the explicitly selected native tier')
+        await until(async () => (await rpc('thread/read', {
+          threadId: conversation.thread.id,
+        })).thread.status.type !== 'active')
+      }
+    })
+  }
+
   const ordinaryCatalog = makeModelCatalog(['claude-opus-4-6'])
   state = await configureCodex({
     files, state, apiKey, origin, model: 'claude-opus-4-6', reasoning: null,
@@ -258,13 +288,30 @@ for (const initiallyFast of [false, true]) test(`real Codex switches groups with
     'an unavailable thread model must not be overwritten during the ordinary-group switch')
   const ordinaryThread = await rpc('thread/start', { cwd: root, approvalPolicy: 'never', sandbox: 'read-only',
     ephemeral: true, model: 'claude-opus-4-6' })
+  const ordinaryRequestIndex = requests.length
   await rpc('turn/start', { threadId: ordinaryThread.thread.id,
     input: [{ type: 'text', text: 'Reply OK once more.' }] })
-  await until(() => requests.length >= 4)
-  assert.equal(requests[3].body.model, 'claude-opus-4-6')
-  assert.notEqual(requests[3].body.service_tier, 'priority', 'ordinary groups must clear the previous Fast tier')
-  assert.equal(requests[3].auth, `Bearer ${apiKey}`)
+  await until(() => requests.length >= ordinaryRequestIndex + 1)
+  assert.equal(requests[ordinaryRequestIndex].body.model, 'claude-opus-4-6')
+  assert.notEqual(requests[ordinaryRequestIndex].body.service_tier, 'priority', 'ordinary groups must clear the previous Fast tier')
+  assert.equal(requests[ordinaryRequestIndex].auth, `Bearer ${apiKey}`)
   await until(async () => (await rpc('thread/read', { threadId: ordinaryThread.thread.id })).thread.status.type !== 'active')
+
+  const reasoningCatalog = makeModelCatalog(['gpt-6.2-sol', 'gpt-6.2-astra'])
+  state = await configureCodex({
+    files, state, apiKey, origin, model: 'gpt-6.2-sol', reasoning: null,
+    fast: false, catalog: reasoningCatalog,
+  })
+  const requestsBeforeReasoning = requests.length
+  assert.equal((await synchronize('new-reasoning-models', reasoningCatalog, { fast: false })).status, 'synced')
+  const reasoningModels = (await rpc('model/list', { includeHidden: true })).data
+  assert.deepEqual(reasoningModels.map((model) => model.model), ['gpt-6.2-sol', 'gpt-6.2-astra'])
+  for (const model of reasoningModels) {
+    assert.equal(model.defaultReasoningEffort, 'medium')
+    assert.deepEqual(model.supportedReasoningEfforts.map(({ reasoningEffort }) => reasoningEffort),
+      ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+  }
+  assert.equal(requests.length, requestsBeforeReasoning, 'catalog refresh must not submit a model request')
 
   state = await configureCodex({
     files, state, apiKey, origin, model: initialModel, reasoning: null,
@@ -280,4 +327,40 @@ for (const initiallyFast of [false, true]) test(`real Codex switches groups with
   assert.equal((await rpc('thread/read', { threadId: first.thread.id })).thread.model, initialModel,
     'switching back must leave the original thread model available')
   await until(async () => (await rpc('thread/read', { threadId: first.thread.id })).thread.status.type !== 'active')
+
+  if (initiallyFast) {
+    const standard = await rpc('thread/start', { cwd: root, approvalPolicy: 'never', sandbox: 'read-only',
+      ephemeral: true, model: fastModel, serviceTier: 'default' })
+    const priority = await rpc('thread/start', { cwd: root, approvalPolicy: 'never', sandbox: 'read-only',
+      ephemeral: true, model: fastModel, serviceTier: 'priority' })
+    for (const enabled of [false, true]) {
+      state = await configureCodex({
+        files, state, apiKey, origin, model: fastModel, reasoning: null,
+        fast: enabled, catalog: fastCatalog,
+      })
+      const before = settingsUpdates.length
+      assert.equal((await synchronize(`isolated-catalog-${enabled}`, fastCatalog,
+        { fast: enabled })).status, 'synced')
+      assert.equal(settingsUpdates.length, before,
+        'a capable catalog refresh must not replace either existing conversation tier')
+    }
+    const sendAndCheck = async (threadId, fast) => {
+      const before = requests.length
+      await rpc('turn/start', { threadId, input: [{ type: 'text', text: 'Reply OK.' }] })
+      await until(() => requests.length === before + 1)
+      const request = requests[before]
+      assert.equal(request.auth, `Bearer ${apiKey}`)
+      assert.equal(request.body.model, fastModel)
+      if (fast) assert.equal(request.body.service_tier, 'priority')
+      else assert.ok(!['fast', 'priority'].includes(request.body.service_tier),
+        'a Standard conversation must not inherit Fast from the shared credential or saved default')
+      await until(async () => (await rpc('thread/read', { threadId })).thread.status.type !== 'active')
+    }
+    await sendAndCheck(standard.thread.id, false)
+    await sendAndCheck(priority.thread.id, true)
+    await rpc('thread/settings/update', { threadId: standard.thread.id, serviceTier: 'priority' })
+    await rpc('thread/settings/update', { threadId: priority.thread.id, serviceTier: 'default' })
+    await sendAndCheck(standard.thread.id, true)
+    await sendAndCheck(priority.thread.id, false)
+  }
 })

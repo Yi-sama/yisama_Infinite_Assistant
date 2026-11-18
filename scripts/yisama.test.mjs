@@ -5,6 +5,7 @@ import { parse } from 'smol-toml'
 import {
   chooseGroup,
   classifyPricing,
+  sortModelsByPrice,
   textModels,
   chooseModel,
   chooseReasoning,
@@ -146,16 +147,49 @@ test('native catalogs expose verified reasoning levels for every current GPT rel
   assert.equal(catalog.models.find((model) => model.slug === 'gpt-6.1-terra').default_reasoning_level, 'medium')
 })
 
-test('native Fast tiers follow the group and the relay model policy, not stale metadata', () => {
+test('GPT-6 reasoning aliases adapt new minor versions and repair stale catalog defaults', () => {
+  const models = ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-luna', 'gpt-6.12-terra']
+  const known = [
+    { slug: models[0], default_reasoning_level: 'none', supported_reasoning_levels: [] },
+    { slug: models[1], default_reasoning_level: 'high',
+      supported_reasoning_levels: [{ effort: 'high', description: 'Existing description' }] },
+  ]
+  for (const fast of [false, true]) {
+    const catalog = makeModelCatalog(models, known, { fast })
+    for (const model of catalog.models) {
+      assert.deepEqual(model.supported_reasoning_levels.map(({ effort }) => effort),
+        ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'])
+    }
+    assert.equal(catalog.models[0].default_reasoning_level, 'medium')
+    assert.equal(catalog.models[1].default_reasoning_level, 'high')
+    assert.equal(catalog.models[1].supported_reasoning_levels[2].description, 'Existing description')
+  }
+  assert.deepEqual(known[0].supported_reasoning_levels, [], 'source metadata must stay untouched')
+})
+
+test('GPT-6 reasoning defaults do not leak to unknown model variants or other families', () => {
+  const models = ['gpt-6.2', 'gpt-6.2-mini', 'gpt-6.2-pro', 'gpt-6.2-solar',
+    'gpt-7-sol', 'gemini-3-flash', 'claude-opus-4-6']
+  for (const model of makeModelCatalog(models).models) {
+    assert.deepEqual(model.supported_reasoning_levels, [])
+    assert.equal(model.default_reasoning_level, 'none')
+  }
+})
+
+test('native Fast tiers follow relay capabilities without setting a paid model default', () => {
   const known = [{ slug: 'gpt-5.5', service_tiers: [
     { id: 'priority', name: 'Fast', description: 'Old description' },
     { id: 'ultrafast', name: 'Ultra Fast', description: 'Not supported by this relay' },
   ], additional_speed_tiers: ['fast', 'ultrafast'], default_service_tier: 'ultrafast' }]
-  const models = ['gpt-5.5', 'gpt-6.1-sol', 'gemini-3-flash', 'gpt-5-pro', 'Auto']
-  const enabled = makeModelCatalog(models, known, { fast: true })
+  const models = ['gpt-5.5', 'gpt-6.2-sol', 'gemini-3-flash', 'gpt-5-pro', 'Auto']
+  const enabled = makeModelCatalog(models, known, {
+    fast: true, fastRates: { default_ratio: 1.5, model_ratios: { 'gpt-6.2-sol': 2 } },
+  })
+  assert.equal(enabled.models[0].service_tiers[0].description, '1.5x usage when Fast is confirmed')
+  assert.equal(enabled.models[1].service_tiers[0].description, '2x usage when Fast is confirmed')
   for (const model of enabled.models.slice(0, 2)) {
     assert.deepEqual(model.service_tiers.map((tier) => [tier.id, tier.name]), [['priority', 'Fast']])
-    assert.equal(model.default_service_tier, 'priority')
+    assert.equal(model.default_service_tier, null)
     assert.deepEqual(model.additional_speed_tiers, ['fast'])
   }
   for (const model of [...enabled.models.slice(2), ...makeModelCatalog(models, known).models]) {
@@ -164,6 +198,10 @@ test('native Fast tiers follow the group and the relay model policy, not stale m
     assert.equal(model.default_service_tier, null)
   }
   assert.equal(known[0].default_service_tier, 'ultrafast', 'source metadata must remain untouched')
+  for (const rates of [undefined, { default_ratio: '2' }, { default_ratio: 0 }]) {
+    const [{ service_tiers }] = makeModelCatalog(models, known, { fast: true, fastRates: rates }).models
+    assert.equal(service_tiers[0].description, 'Fast usage rate unavailable')
+  }
 })
 
 test('preserves quoted tables, multiline strings, and updates the active profile', () => {
@@ -342,6 +380,26 @@ test('pricing classification keeps only chat models and hides media groups', () 
     ['gpt-x', 'claude-x', 'gpt-free-call', 'unknown-llm'])
   assert.deepEqual(textModels(['gpt-x', 'gpt-image-2'], classifyPricing(null)), ['gpt-x'],
     'without pricing data the name-based filter still applies')
+})
+
+test('model prices sort descending by input then output with deterministic ties', () => {
+  const pricing = classifyPricing({ data: [
+    { model_name: 'gpt-expensive', quota_type: 0, model_ratio: 4, completion_ratio: 5 },
+    { model_name: 'gpt-output', quota_type: 0, model_ratio: 1, completion_ratio: 20 },
+    { model_name: 'gpt-tie-b', quota_type: 0, model_ratio: 1, completion_ratio: 5 },
+    { model_name: 'gpt-tie-a', quota_type: 0, model_ratio: 1, completion_ratio: 5 },
+    { model_name: 'gpt-free', quota_type: 1, model_price: 0 },
+    { model_name: 'gpt-invalid', quota_type: 0, model_ratio: -1 },
+  ] })
+  const models = ['gpt-unknown', 'gpt-tie-b', 'gpt-free', 'gpt-output',
+    'gpt-expensive', 'gpt-invalid', 'gpt-tie-a']
+  const original = [...models]
+  const expected = ['gpt-expensive', 'gpt-output', 'gpt-tie-a', 'gpt-tie-b',
+    'gpt-free', 'gpt-invalid', 'gpt-unknown']
+  assert.deepEqual(sortModelsByPrice(models, pricing), expected)
+  assert.deepEqual(sortModelsByPrice([...models].reverse(), pricing), expected)
+  assert.deepEqual(models, original, 'sorting must not mutate the relay listing')
+  assert.deepEqual(sortModelsByPrice(models, classifyPricing(null)), [...models].sort())
 })
 
 test('a lost connection to the primary host falls back to the Chengdu route and remembers it', async () => {

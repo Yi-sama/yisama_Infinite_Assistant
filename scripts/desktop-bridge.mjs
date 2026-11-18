@@ -5,6 +5,9 @@ import { checkForUpdates, prepareUpdate } from './online-update.mjs'
 import {
   desktopLogin,
   desktopAuthOptions,
+  desktopOAuthStart,
+  desktopOAuthStatus,
+  desktopOAuthCancel,
   desktopRegister,
   desktopSendVerification,
   desktopSendPasswordResetVerification,
@@ -27,6 +30,7 @@ import {
 
 const MAX_LINE_LENGTH = 16 * 1024
 const ACTIONS = new Set(['status', 'balance', 'login', 'authOptions', 'register', 'sendVerification',
+  'oauthStart', 'oauthStatus', 'oauthCancel',
   'sendPasswordResetVerification', 'resetPassword',
   'select', 'reconfigure', 'rechargeInfo', 'rechargeAmount', 'rechargePay', 'recharge', 'redeem',
   'restore', 'fast', 'checkUpdate', 'installUpdate', 'codexCheck', 'codexRepair'])
@@ -41,8 +45,10 @@ export function validateRequest(value) {
     throw new Error('invalid bridge request')
   }
   const limits = { group: 200, model: 200, username: 200, password: 1024, email: 254,
-    verificationCode: 100, loginId: 100, twoFactorCode: 100, paymentMethod: 40, redeemCode: 200 }
+    verificationCode: 100, loginId: 100, twoFactorCode: 100, paymentMethod: 40, redeemCode: 200, provider: 10 }
   const allowed = value.action === 'login' ? ['username', 'password', 'loginId', 'twoFactorCode']
+    : value.action === 'oauthStart' ? ['provider']
+      : ['oauthStatus', 'oauthCancel'].includes(value.action) ? ['loginId']
     : value.action === 'register' ? ['username', 'password', 'email', 'verificationCode']
       : ['sendVerification', 'sendPasswordResetVerification'].includes(value.action) ? ['email']
         : value.action === 'resetPassword' ? ['email', 'verificationCode', 'password']
@@ -86,6 +92,13 @@ export function validateRequest(value) {
     request.amount = value.amount
   }
   if (value.action === 'rechargePay' && !request.paymentMethod) throw new Error('invalid bridge request')
+  if (value.action === 'oauthStart' && !['google', 'github'].includes(request.provider)) {
+    throw new Error('invalid bridge request')
+  }
+  if (['oauthStatus', 'oauthCancel'].includes(value.action) &&
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(request.loginId || '')) {
+    throw new Error('invalid bridge request')
+  }
   if (value.action === 'login') {
     const credentials = value.username !== undefined || value.password !== undefined
     const challenge = value.loginId !== undefined || value.twoFactorCode !== undefined
@@ -118,6 +131,9 @@ export async function handleRequest(request) {
   if (action === 'status') return desktopStatus()
   if (action === 'balance') return desktopBalance()
   if (action === 'authOptions') return desktopAuthOptions()
+  if (action === 'oauthStart') return desktopOAuthStart(details)
+  if (action === 'oauthStatus') return desktopOAuthStatus(details)
+  if (action === 'oauthCancel') return desktopOAuthCancel(details)
   if (action === 'login') return desktopLogin(details)
   if (action === 'register') return desktopRegister(details)
   if (action === 'sendVerification') return desktopSendVerification(details)

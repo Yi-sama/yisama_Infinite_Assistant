@@ -213,6 +213,8 @@ test('real Codex sends priority Responses and the selected reasoning including U
       state = await configureCodex({ files, state, apiKey, origin, model: 'gpt-5.6-sol', reasoning: level })
       const start = received.length
       const result = await exec(binary, [
+        // Model transport fixtures must not start unrelated online plugin discovery.
+        '--disable', 'plugins', '--disable', 'plugin_discovery_prefetch',
         // Route background plugin catalog requests to the fixture as well.
         '--no-daemon', '-c', `chatgpt_base_url="${origin}"`,
         'exec', '--strict-config', '--skip-git-repo-check', '--ephemeral',

@@ -72,6 +72,16 @@ test('release builder emits only bundled runtime entries', async (t) => {
   assert.equal(manifest.licenseRequired, false)
 
   const bundled = await import(pathToFileURL(path.join(output, 'scripts', 'codex-assistant.mjs')).href)
+  assert.match(assistant, /process_attached|process_exit/)
+  const diagnosticDirectory = path.join(output, 'test-diagnostics')
+  // The production observer is bundled, so installation needs no extra module.
+  const diagnostic = await bundled.createCodexDiagnostics({ directory: diagnosticDirectory, desktopPid: process.pid,
+    monitor: null })
+  await diagnostic.record({ event: 'app_server_error', reason: 'unavailable', message: 'sk-private' })
+  await diagnostic.close()
+  const diagnosticLog = await fs.readFile(path.join(diagnosticDirectory, 'app-server.jsonl'), 'utf8')
+  assert.match(diagnosticLog, /"reason":"unavailable"/)
+  assert.doesNotMatch(diagnosticLog, /sk-private|message/)
   const listeners = new Set()
   const methods = []
   const window = {
@@ -90,6 +100,33 @@ test('release builder emits only bundled runtime entries', async (t) => {
     setTimeout, clearTimeout, document: { querySelectorAll: () => [] },
   }), null, 'the minified restart check must execute independently inside the renderer')
   assert.deepEqual(methods, ['thread/loaded/list'])
+
+  const nativeListeners = new Set()
+  const nativeStatuses = []
+  const nativeSettings = { version: 'bundle-test', apiKey: 'sk-bundled-test-only' }
+  const nativeWindow = {
+    __yisamaInfiniteAssistant: { nativeStatus: (status) => nativeStatuses.push(status) },
+    __codexRoot: { _internalRoot: { current: {} } },
+    __yisamaNativeModelSync: { version: nativeSettings.version, status: 'synced' },
+    __yisamaNativeAdapterUnsupported: true,
+    __yisamaNativeFast: { authorize() {}, isBusy: () => false, needsReload: () => false },
+    addEventListener(_type, listener) { nativeListeners.add(listener) },
+    removeEventListener(_type, listener) { nativeListeners.delete(listener) },
+    electronBridge: { async sendMessageFromView({ hostId, request }) {
+      assert.equal(request.method, 'getAuthStatus')
+      for (const listener of nativeListeners) listener({ data: { type: 'mcp-response', hostId,
+        message: { id: request.id, result: { authMethod: 'apikey', authToken: nativeSettings.apiKey } } } })
+    } },
+  }
+  nativeWindow.top = nativeWindow
+  const nativeResult = await runInNewContext(`(${bundled.syncNativeModels.toString()})(settings)`, {
+    window: nativeWindow, location: { href: 'app://-/index.html' }, settings: nativeSettings,
+    crypto: webcrypto, setTimeout, clearTimeout,
+  })
+  assert.equal(nativeResult.status, 'unsupported',
+    'the minified runtime must not acknowledge incompatible controls as synchronized')
+  assert.equal(nativeStatuses.at(-1), 'unsupported')
+  assert.ok(!nativeStatuses.includes('synced'))
 })
 
 test('silent assistant-only updates retain detection, first-install consent and running-task protection', async () => {

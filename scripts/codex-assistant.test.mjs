@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
 import fs from 'node:fs/promises'
 import os from 'node:os'
@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { createHash, webcrypto } from 'node:crypto'
 import { runInNewContext } from 'node:vm'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import {
   adaptNativeFastSource, adaptNativeChunkSource, adaptNativeI18nSource, adaptNativeGateSource, adaptNativeRuntimeSource, adaptNativeHostSource, installHostFallback, installNativeFast, installNativeStartup, syncNativeModels, codexRestartBlocker, allowedTarget, AssistantTarget, CdpConnection, CODEX_PAGE, codexStartedAt, createRequestQueue, readUpdateMarker,
   restartAssistant, restartCodex, runAssistant, shouldReload, validateEndpoint, validateUpdateMarker,
@@ -313,6 +314,37 @@ test('chat branching no longer waits forever for a missing permission-refresh ex
   }
 })
 
+test('fork placement settings use native defaults in both Vite and Rspack builds', () => {
+  const readers = [
+    'read:t=>null!=e&&e.get("sidebarCustomSectionsEnabled"===t?Pn:lr)',
+    'read:t=>e!=null&&e.get(t===`sidebarCustomSectionsEnabled`?Pn:lr)',
+  ]
+  for (const reader of readers) {
+    const source = `var settings={${reader}};`
+    for (const native of [undefined, null, false, true]) {
+      const reads = []
+      const settings = runInNewContext(adaptNativeRuntimeSource(source) + ';settings', {
+        window: {}, e: { get: (key) => { reads.push(key); return native } }, Pn: 'sections', lr: 'server',
+      })
+      for (const key of ['sidebarCustomSectionsEnabled', 'useAppServerCustomSections']) {
+        assert.equal(settings.read(key), native ?? false, `${reader}: ${key}`)
+      }
+      assert.deepEqual(reads, ['sections', 'server'], 'native settings still own both values')
+    }
+    const settings = runInNewContext(adaptNativeRuntimeSource(source) + ';settings', {
+      window: {}, e: null, Pn: 'sections', lr: 'server',
+    })
+    assert.equal(settings.read('sidebarCustomSectionsEnabled'), false)
+    assert.equal(settings.read('useAppServerCustomSections'), false)
+    const patched = adaptNativeRuntimeSource(source)
+    assert.equal(adaptNativeRuntimeSource(patched).split('\n')[0], patched.split('\n')[0],
+      'a repeated adapter must not wrap the reader again')
+  }
+  const ambiguous = readers.map((reader, index) => `var settings${index}={${reader}};`).join('')
+  assert.equal(adaptNativeRuntimeSource(ambiguous).split('\n')[0], ambiguous,
+    'two candidate readers are ambiguous and must stay unchanged')
+})
+
 test('missing desktop experiment assignments fall back to all-off defaults only after a grace period', async () => {
   const realNow = Date.now
   let now = 1000
@@ -352,7 +384,7 @@ test('host services are wrapped only at the one setter of the telemetry host var
   const source = 'function a(e){x=e}function b(e){KQ=e}var x,KQ;function c(){let t=KQ?.performanceTelemetry;return KQ?.tracing}'
   const adapted = adaptNativeHostSource(source)
   assert.match(adapted, /function a\(e\)\{x=e\}/)
-  assert.match(adapted, /function b\(e\)\{KQ=\(function installHostFallback/)
+  assert.ok(adapted.includes(`function b(e){KQ=(${installHostFallback.toString()}`))
   assert.match(adapted, /__yisamaNativeHostSourceReady=true/)
   assert.doesNotThrow(() => new Function(adapted))
   for (const other of ['let a=1;', source + 'x?.performanceTelemetry;',
@@ -411,11 +443,15 @@ test('native controls preserve the 26.1027 team selector and capture host outsid
   controller.dispose()
 })
 
-function fastFixture({ serverFailure = false, nativeFailure = false, ownAuth = true, serverDelay = 0, lang } = {}) {
+function fastFixture({ serverFailure = false, nativeFailure = false, ownAuth = true,
+  holdServer = false, initiallyEnabled = true, lang } = {}) {
   const listeners = new Set()
   const events = new EventEmitter()
   const calls = []
   const authCalls = []
+  const serverEnabled = initiallyEnabled
+  let nativeTier = initiallyEnabled ? 'priority' : null
+  let confirm
   const key = 'sk-isolated-native-fast-test-only'
   const window = {
     __yisamaNativeFastSourceReady: true,
@@ -439,10 +475,10 @@ function fastFixture({ serverFailure = false, nativeFailure = false, ownAuth = t
         window.__yisamaNativeFast.receive({
           id: request.id, ok: !serverFailure, data: { enabled: request.enabled },
         })
-        queueMicrotask(() => events.emit('settled', request))
       }
-      if (serverDelay > 0) setTimeout(reply, serverDelay)
+      if (holdServer) confirm = reply
       else queueMicrotask(reply)
+      events.emit('requested', request)
     },
   }
   window.top = window
@@ -451,12 +487,15 @@ function fastFixture({ serverFailure = false, nativeFailure = false, ownAuth = t
     ...(lang ? { document: { documentElement: { lang } } } : {}),
   })
   const controller = window.__yisamaNativeFast
-  controller.authorize({ apiKey: key, fastAvailable: true, fastEnabled: true })
+  controller.authorize({ apiKey: key, fastAvailable: true, fastEnabled: initiallyEnabled })
   const native = async (tier, source) => {
     calls.push({ nativeTier: tier, source })
-    return !nativeFailure
+    if (nativeFailure) return false
+    nativeTier = tier
+    return true
   }
-  return { window, controller, native, calls, authCalls, key, events }
+  return { window, controller, native, calls, authCalls, key, events,
+    confirm: () => confirm(), serverEnabled: () => serverEnabled, nativeTier: () => nativeTier }
 }
 
 test('only a Chinese interface reloads once to pick up the local translation and feature switches', () => {
@@ -474,84 +513,153 @@ test('only a Chinese interface reloads once to pick up the local translation and
   }
 })
 
-test('native Fast updates the native UI before the server and preserves native account access', async () => {
+test('native Fast validates the owned account before native persistence on the first click', async (t) => {
   const { controller, native, calls, authCalls, key, window, events } = fastFixture()
+  t.after(() => controller.dispose())
   assert.equal(controller.access('local', 'apikey')?.fast, true)
   assert.equal(controller.access('local', 'chatgpt'), null)
   assert.equal(controller.access('remote', 'apikey'), null)
   assert.equal(controller.wrap('local', 'chatgpt', native), native)
   const wrapped = controller.wrap('local', 'apikey', native)
   assert.equal(controller.wrap('local', 'apikey', native), wrapped)
-  const firstReply = once(events, 'settled')
+  const firstRequest = once(events, 'requested')
   assert.equal(await wrapped(null, 'composer_menu'), true)
-  const [firstServerCall] = await firstReply
-  assert.equal(calls[0].nativeTier, null)
+  const [firstServerCall] = await firstRequest
+  assert.equal(calls[0], firstServerCall)
+  assert.equal(calls[1].nativeTier, null)
   assert.equal(firstServerCall.enabled, false)
   assert.equal(firstServerCall.keyFingerprint, createHash('sha256').update(key).digest('hex'))
   assert.deepEqual(authCalls, ['getAuthStatus'])
   assert.equal(JSON.stringify(calls).includes(key), false)
-  const secondReply = once(events, 'settled')
   assert.equal(await wrapped('priority', 'composer_menu'), true)
-  await secondReply
   assert.equal(calls.findLast((call) => call.action === 'fast').enabled, true)
   assert.equal(calls.findLast((call) => Object.hasOwn(call, 'nativeTier')).nativeTier, 'priority')
   window.__yisamaNativeFastSourceReady = false
   assert.equal(controller.access('local', 'apikey'), null)
-  controller.dispose()
 })
 
-test('native Fast rolls the optimistic native setting back when server confirmation fails', async () => {
+test('native Fast failures never write a shared flag or roll back from another conversation default', async () => {
   for (const options of [{ serverFailure: true }, { nativeFailure: true }, { ownAuth: false }]) {
-    const { controller, native, calls } = fastFixture(options)
+    const { controller, native, calls, serverEnabled, nativeTier } = fastFixture(options)
     const result = await controller.wrap('local', 'apikey', native)(null, 'composer_menu')
-    await delay(50)
-    assert.equal(result, true)
+    assert.equal(result, false)
     const changes = calls.filter((call) => call.action === 'fast')
     assert.deepEqual(changes.map((call) => call.enabled),
-      options.ownAuth === false || options.nativeFailure ? [] : [false])
-    assert.equal(calls.filter((call) => Object.hasOwn(call, 'nativeTier')).length,
-      2)
+      options.ownAuth === false ? [] : [false])
+    assert.deepEqual(calls.filter((call) => Object.hasOwn(call, 'nativeTier')).map((call) => call.nativeTier),
+      options.nativeFailure ? [null] : [])
+    assert.equal(serverEnabled(), true)
+    assert.equal(nativeTier(), 'priority')
     assert.equal(calls.at(-1).status, 'error')
     controller.dispose()
   }
 })
 
-test('native Fast rejects a synchronous native setter failure before painting', async () => {
+test('native Fast makes no rollback writes after a synchronous native failure', async () => {
   const { controller, calls } = fastFixture()
   const native = () => false
   assert.equal(await controller.wrap('local', 'apikey', native)(null, 'composer_menu'), false)
-  assert.equal(calls.some((call) => call.action === 'fast'), false)
+  assert.deepEqual(calls.filter((call) => call.action === 'fast').map((call) => call.enabled), [false])
   assert.equal(controller.isBusy(), false)
   controller.dispose()
 })
 
-test('native Fast returns before a delayed server confirmation completes', async () => {
-  const { controller, native, calls } = fastFixture({ serverDelay: 40 })
-  assert.equal(await controller.wrap('local', 'apikey', native)(null, 'composer_menu'), true)
-  assert.equal(calls[0].nativeTier, null)
+test('an immediately submitted first turn after Fast is displayed sees the persisted native tier', async (t) => {
+  const { controller, native, calls, events, confirm, serverEnabled, nativeTier } =
+    fastFixture({ holdServer: true, initiallyEnabled: false })
+  t.after(() => controller.dispose())
+  const wrapped = controller.wrap('local', 'apikey', native)
+  const requested = once(events, 'requested')
+  const firstClick = wrapped('priority', 'composer_menu')
+  await requested
+  assert.equal(calls.some((call) => Object.hasOwn(call, 'nativeTier')), false)
+  assert.equal(serverEnabled(), false)
+  assert.equal(nativeTier(), null)
   assert.equal(controller.isBusy(), true)
-  await delay(60)
+  assert.equal(await wrapped('priority', 'composer_menu'), false, 'a duplicate click cannot start another write')
+  confirm()
+  assert.equal(await firstClick, true)
+  assert.equal(calls.at(-1).nativeTier, 'priority')
+  assert.equal(nativeTier(), 'priority')
+  assert.equal(serverEnabled(), false, 'the token flag must remain unchanged')
   assert.equal(controller.isBusy(), false)
-  assert.equal(calls.find((call) => call.action === 'fast').enabled, false)
-  controller.dispose()
 })
 
-test('native Fast returns before delayed native persistence completes', async () => {
-  const { controller, calls } = fastFixture()
-  const native = (tier, source) => new Promise((resolve) => {
-    calls.push({ nativeTier: tier, source })
-    setTimeout(() => resolve(true), 60)
+test('native Fast waits for persistence and never reverts a failed conversation to the global default', async (t) => {
+  const { controller, calls, key } = fastFixture({ initiallyEnabled: true })
+  t.after(() => controller.dispose())
+  let persistedTier = null
+  for (const succeeds of [false, true]) {
+    const entered = new EventEmitter()
+    let settle
+    const native = (tier) => new Promise((resolve) => {
+      calls.push({ nativeTier: tier })
+      settle = () => {
+        if (succeeds) persistedTier = tier
+        resolve(succeeds)
+      }
+      entered.emit('persisting')
+    })
+    const persisting = once(entered, 'persisting')
+    const pending = controller.wrap('local', 'apikey', native)('priority', 'composer_menu')
+    await persisting
+    assert.equal(controller.isBusy(), true)
+    assert.equal(persistedTier, null, 'another conversation can be Standard while the saved default is Fast')
+    settle()
+    assert.equal(await pending, succeeds)
+    assert.equal(persistedTier, succeeds ? 'priority' : null)
+    assert.equal(controller.isBusy(), false)
+    controller.authorize({ apiKey: key, fastAvailable: true, fastEnabled: true })
+  }
+  assert.equal(calls.filter((call) => Object.hasOwn(call, 'nativeTier')).length, 2,
+    'a rejected native setter must not be followed by a global-default rollback')
+})
+
+test('native Fast rejects account replacement or disposal while validation is pending', async () => {
+  for (const change of ['account', 'dispose']) {
+    const { controller, native, calls, events, confirm } = fastFixture({ holdServer: true })
+    const requested = once(events, 'requested')
+    const pending = controller.wrap('local', 'apikey', native)(null, 'composer_menu')
+    await requested
+    if (change === 'dispose') controller.dispose()
+    else controller.authorize({ apiKey: 'sk-another-account', fastAvailable: true })
+    confirm()
+    assert.equal(await pending, false)
+    assert.equal(calls.some((call) => Object.hasOwn(call, 'nativeTier')), false)
+    assert.equal(calls.filter((call) => call.action === 'fast').length, 1)
+    controller.dispose()
+  }
+})
+
+test('a new draft keeps its previous tier until the owned native setter succeeds', async (t) => {
+  const { controller, window, native, events, confirm } = fastFixture({ holdServer: true, initiallyEnabled: false })
+  t.after(() => controller.dispose())
+  const draftSource = '\nvar draft=async(n,c,e,t,u,a)=>{' +
+    'n&&c(t=>({...t,isManuallyChanged:!0,serviceTier:{value:nD(e)}}));' +
+    'let[l]=await Promise.all([u.setServiceTier(e,t),n?tg(a,u.hostId).clearPrewarmedThreads():void 0]);return l}'
+  let draftTier = 'default'
+  const clearedAtTiers = []
+  const draft = runInNewContext(adaptNativeChunkSource(chunkFastSource + draftSource) + '\ndraft', {
+    window, nD: (tier) => tier ?? 'default',
+    tg: () => ({ clearPrewarmedThreads() { clearedAtTiers.push(draftTier) } }),
   })
-  const started = Date.now()
-  assert.equal(await controller.wrap('local', 'apikey', native)(null, 'composer_menu'), true)
-  assert.ok(Date.now() - started < 40, 'the picker must not wait for native persistence')
-  assert.equal(calls[0].nativeTier, null)
-  assert.equal(calls.some((call) => call.action === 'fast'), false)
-  assert.equal(controller.isBusy(), true)
-  await delay(90)
-  assert.equal(calls.find((call) => call.action === 'fast').enabled, false)
-  assert.equal(controller.isBusy(), false)
-  controller.dispose()
+  const updateDraft = (update) => { draftTier = update({}).serviceTier.value }
+  const requested = once(events, 'requested')
+  const selecting = draft(true, updateDraft, 'priority', 'composer_menu', {
+    setServiceTier: controller.wrap('local', 'apikey', native), hostId: 'local',
+  })
+  await requested
+  assert.equal(draftTier, 'default')
+  assert.deepEqual(clearedAtTiers, [])
+  confirm()
+  assert.equal(await selecting, true)
+  assert.equal(draftTier, 'priority')
+  assert.deepEqual(clearedAtTiers, ['priority'])
+  const foreignSelection = draft(true, updateDraft, null, 'composer_menu', {
+    setServiceTier: native, hostId: 'remote',
+  })
+  assert.equal(draftTier, 'default', 'native behavior is unchanged for other accounts')
+  assert.equal(await foreignSelection, true)
 })
 
 test('native Fast does not alter an unowned API provider or enable Ultra Fast', async () => {
@@ -617,7 +725,7 @@ function nativeSyncFixture() {
   const listeners = new Set()
   const calls = []
   const state = { mounted: true, queryReady: true, loading: false, draft: '', panelOpen: false, reloadRequested: false,
-    active: false, needsReload: true, catalog: [], invalidations: 0, updates: [] }
+    active: false, needsReload: true, catalog: [], invalidations: 0, updates: [], now: Date.now() }
   const settings = { version: 'test', apiKey: 'sk-native-test-only', provider: 'yisama', fastAvailable: true }
   const props = { client: { getQueryCache() {}, async invalidateQueries() { state.invalidations++ } } }
   const root = { get memoizedProps() { return state.queryReady ? props : null } }
@@ -645,7 +753,13 @@ function nativeSyncFixture() {
         state.authToken = request.params.apiKey
       }
       if (request.method === 'thread/read') state.onThreadRead?.()
-      if (request.method === 'thread/settings/update') state.updates.push(request.params)
+      if (request.method === 'thread/settings/update') {
+        state.updates.push(request.params)
+        if (state.failMethod !== request.method) {
+          const { threadId, ...settings } = request.params
+          Object.assign(state.threads[threadId], settings)
+        }
+      }
       const result = request.method === 'getAuthStatus'
         ? state.loading ? { authMethod: null, isLoading: true }
           : { authMethod: 'apikey', authToken: state.authToken ?? settings.apiKey }
@@ -656,13 +770,15 @@ function nativeSyncFixture() {
       queueMicrotask(() => {
         for (const listener of listeners) listener({ data: { type: 'mcp-response', hostId: 'local',
           message: { id: request.id, result,
-            ...(state.failMethod === request.method ? { error: { message: 'isolated failure' } } : {}) } } })
+            ...(state.failMethod === request.method
+              ? { error: state.rpcError || { message: 'isolated failure' } } : {}) } } })
       })
     } },
   }
   window.top = window
   const sync = () => runInNewContext(`(${syncNativeModels.toString()})(settings)`, {
     window, location: { href: CODEX_PAGE }, settings, crypto: webcrypto, TextEncoder, setTimeout, clearTimeout,
+    Date: { now: () => state.now },
     document: { querySelectorAll: () => [{ isContentEditable: true, get textContent() { return state.draft } }] },
   })
   return { state, window, calls, sync, settings }
@@ -922,6 +1038,39 @@ test('native Fast waits for initial mount and authentication without caching a s
   assert.equal((await sync()).status, 'synced')
 })
 
+test('temporary native authentication failures recover without a new revision or restart', async () => {
+  const { state, window, calls, sync, settings } = nativeSyncFixture()
+  state.needsReload = false
+  state.failMethod = 'getAuthStatus'
+  state.rpcError = { code: -32603, phase: 'getAuthStatus',
+    message: `Codex app-server process is not available ${settings.apiKey}` }
+  const failure = await sync()
+  assert.equal(failure.status, 'error')
+  assert.equal(failure.stage, 'authentication')
+  assert.equal(failure.code, -32603)
+  assert.equal(state.authorized, false)
+  assert.doesNotMatch(JSON.stringify(failure), /sk-native|not available/)
+  state.failMethod = null
+  const before = calls.length
+  assert.equal((await sync()).status, 'error')
+  assert.equal(calls.length, before, 'a temporary failure must respect its cooldown')
+  state.now += 5001
+  assert.equal((await sync()).status, 'synced', 'the recovered backend must be checked with the same configuration')
+  assert.equal(window.__yisamaNativeModelSync.version, settings.version)
+  assert.equal(state.authorized, true)
+  assert.equal(state.reloadRequested, false)
+  assert.equal(calls.filter((method) => method === 'getAuthStatus').length, 2)
+})
+
+test('cached authentication errors from an older helper are revalidated with the same revision', async () => {
+  const { state, window, calls, sync, settings } = nativeSyncFixture()
+  state.needsReload = false
+  window.__yisamaNativeModelSync = { version: settings.version, status: 'error', stage: 'authentication' }
+  assert.equal((await sync()).status, 'synced')
+  assert.equal(calls.filter((method) => method === 'getAuthStatus').length, 1)
+  assert.equal(state.authorized, true)
+})
+
 test('renderer reload waits for the native query provider before starting catalog synchronization', async () => {
   const { state, window, calls, sync } = nativeSyncFixture()
   state.queryReady = false
@@ -963,7 +1112,7 @@ test('native synchronization accepts extra native models without managing their 
     supportedReasoningEfforts: [{ reasoningEffort: 'high' }, { reasoningEffort: 'ultra' }],
   }]
   state.threads = {
-    owned: { modelProvider: 'yisama', model: 'gpt-owned' },
+    owned: { modelProvider: 'yisama', model: 'gpt-owned', status: { type: 'idle' } },
     extra: { modelProvider: 'yisama', model: 'native-extra' },
     foreign: { modelProvider: 'personal', model: 'gpt-owned' },
   }
@@ -972,9 +1121,158 @@ test('native synchronization accepts extra native models without managing their 
   assert.equal(window.__yisamaNativeModelSync.status, 'synced')
   assert.equal(state.authorized, true)
   assert.equal(state.invalidations, 1)
-  assert.deepEqual(state.updates.map((update) => ({ ...update })),
-    [{ threadId: 'owned', model: 'gpt-owned', serviceTier: 'priority' }])
+  assert.deepEqual(state.updates, [], 'a catalog refresh must not enable Fast on another thread')
   assert.equal(JSON.stringify(state.catalog), before, 'native-only models must remain unchanged')
+})
+
+test('catalog revisions preserve opposite GPT conversation tiers and only clear unsupported owned models', async () => {
+  const { state, sync, settings } = nativeSyncFixture()
+  state.needsReload = false
+  state.catalog = [
+    { model: 'gpt-owned', serviceTiers: [{ id: 'priority' }] },
+    { model: 'ordinary-owned', serviceTiers: [] },
+  ]
+  state.threads = {
+    standard: { modelProvider: 'yisama', model: 'gpt-owned', serviceTier: null, status: { type: 'idle' } },
+    fast: { modelProvider: 'yisama', model: 'gpt-owned', serviceTier: 'priority', status: { type: 'idle' } },
+    ordinary: { modelProvider: 'yisama', model: 'ordinary-owned', serviceTier: 'priority', status: { type: 'idle' } },
+    foreign: { modelProvider: 'personal', model: 'ordinary-owned', serviceTier: 'priority', status: { type: 'idle' } },
+    extra: { modelProvider: 'yisama', model: 'native-extra', serviceTier: 'priority', status: { type: 'idle' } },
+  }
+  const before = structuredClone(state.threads)
+  for (const [index, enabled] of [true, false, true].entries()) {
+    Object.assign(settings, {
+      version: `catalog-${index}`, catalogVersion: `catalog-${index}`, fastEnabled: enabled,
+      models: ['gpt-owned', 'ordinary-owned'],
+      modelSettings: {
+        'gpt-owned': { fastAvailable: true, serviceTier: enabled ? 'priority' : null },
+        'ordinary-owned': { fastAvailable: false, serviceTier: null },
+      },
+    })
+    assert.equal((await sync()).status, 'synced')
+    assert.deepEqual(state.threads, {
+      ...before, ordinary: { ...before.ordinary, serviceTier: null },
+    }, 'neither saved default may overwrite any capable conversation tier')
+    assert.ok(state.updates.every((update) => update.threadId === 'ordinary' && update.serviceTier === null))
+  }
+})
+
+test('catalog reconciliation refreshes verified queries first and skips every non-idle thread', async () => {
+  const { state, calls, sync, settings } = nativeSyncFixture()
+  state.needsReload = false
+  Object.assign(settings, {
+    models: ['gpt-owned'], modelSettings: { 'gpt-owned': { serviceTier: null } },
+  })
+  state.catalog = [{ model: 'gpt-owned', serviceTiers: [] }]
+  state.threads = Object.fromEntries(['active', 'notLoaded', 'systemError', 'unknown', 'idle'].map((type) =>
+    [type, { modelProvider: 'yisama', model: 'gpt-owned',
+      ...(type === 'unknown' ? {} : { status: { type } }) }]))
+  state.onThreadRead = () => assert.equal(state.invalidations, 1,
+    'verified catalog queries must refresh before any loaded thread is reconciled')
+  assert.equal((await sync()).status, 'synced')
+  assert.deepEqual(state.updates.map((update) => ({ ...update })),
+    [{ threadId: 'idle', model: 'gpt-owned', serviceTier: null }])
+  assert.equal(calls.includes('thread/interrupt'), false)
+  assert.equal(calls.includes('logout'), false)
+})
+
+test('thread settings errors stay visible, retain native controls and recover without reloading the catalog', async (t) => {
+  for (const rpcError of [
+    { code: -32600, jsonRpcCode: -32602, phase: 'thread/settings/update' },
+    { code: 'METHOD_NOT_FOUND', jsonRpcCode: -32601 },
+  ]) {
+    const { state, window, calls, sync, settings } = nativeSyncFixture()
+    const { controller, window: controlsWindow } = fastFixture()
+    t.after(() => controller.dispose())
+    window.__yisamaNativeFast = controller
+    Object.assign(window, {
+      __yisamaNativeFastSourceReady: true, __yisamaNativeReasoningSourceReady: true,
+    })
+    Object.assign(settings, {
+      catalogVersion: 'verified-catalog', models: ['gpt-owned', 'ordinary-owned'],
+      modelSettings: { 'gpt-owned': {
+        serviceTier: 'priority', fastAvailable: true, reasoningEfforts: ['high', 'ultra'],
+      }, 'ordinary-owned': { fastAvailable: false, serviceTier: null } },
+    })
+    state.catalog = [{
+      model: 'gpt-owned', serviceTiers: [{ id: 'priority' }], defaultServiceTier: 'priority',
+      supportedReasoningEfforts: [{ reasoningEffort: 'high' }, { reasoningEffort: 'ultra' }],
+    }, { model: 'ordinary-owned', serviceTiers: [] }]
+    state.threads = {
+      owned: { modelProvider: 'yisama', model: 'ordinary-owned', serviceTier: 'priority', status: { type: 'idle' } },
+    }
+    state.failMethod = 'thread/settings/update'
+    state.rpcError = { ...rpcError, message: `private failure ${settings.apiKey}` }
+    const failure = await sync()
+    assert.equal(failure.status, 'error')
+    assert.equal(failure.stage, 'thread-settings')
+    assert.equal(failure.code, rpcError.code)
+    assert.equal(failure.jsonRpcCode, rpcError.jsonRpcCode)
+    assert.equal(failure.phase, 'thread/settings/update')
+    assert.equal(state.nativeSync, 'error', 'a failed settings write must never look synchronized')
+    assert.equal(state.invalidations, 1, 'the verified catalog remains available despite a thread error')
+    assert.equal(controller.access('local', 'apikey')?.fast, true)
+    assert.equal(controller.access('remote', 'apikey'), null)
+    const options = controller.modelOptions('local', 'apikey', {
+      enabledReasoningEfforts: new Set(), models: [{ model: 'gpt-owned', supportedReasoningEfforts: [] }],
+    })
+    assert.equal(options.includeUltraReasoningEffort, true, 'Ultra must remain available too')
+    assert.equal(controlsWindow.__yisamaNativeAdapterUnsupported, undefined)
+    assert.equal(window.__yisamaNativeAdapterUnsupported, undefined,
+      'method-not-found is not evidence for an RPC fallback or an unsupported renderer')
+    assert.doesNotMatch(JSON.stringify(failure), /sk-native|private failure/)
+    const before = calls.length
+    assert.equal((await sync()).status, 'error')
+    assert.equal(calls.length, before, 'the cooldown must not hide errors or hammer the native bridge')
+    state.now += 5001
+    assert.equal((await sync()).status, 'error', 'a repeated failure must remain visible')
+    assert.equal(calls.filter((method) => method === 'account/login/start').length, 1)
+    assert.equal(state.invalidations, 1)
+    state.failMethod = null
+    state.now += 5001
+    assert.equal((await sync()).status, 'synced', 'the same version must recover when the write succeeds')
+    assert.equal(window.__yisamaNativeModelSync.status, 'synced')
+    assert.equal(state.nativeSync, 'synced')
+    assert.equal(calls.filter((method) => method === 'model/list').length, 1)
+    assert.equal(calls.filter((method) => method === 'account/login/start').length, 1)
+    assert.deepEqual([...new Set(calls)], [
+      'getAuthStatus', 'account/login/start', 'model/list', 'thread/loaded/list', 'thread/read',
+      'thread/settings/update',
+    ], 'recovery must use only the existing RPCs, not a renderer-only persistence fallback')
+  }
+})
+
+test('native RPC failures preserve safe codes and phase even when the version stays blocked', async () => {
+  const { state, window, calls, sync } = nativeSyncFixture()
+  state.failMethod = 'model/list'
+  state.rpcError = { code: 'CATALOG_ERROR', jsonRpcCode: -32603, phase: 'native-catalog' }
+  const failure = await sync()
+  assert.equal(failure.status, 'error')
+  assert.equal(failure.stage, 'catalog')
+  assert.equal(failure.code, 'CATALOG_ERROR')
+  assert.equal(failure.jsonRpcCode, -32603)
+  assert.equal(failure.phase, 'native-catalog')
+  assert.equal(window.__yisamaNativeModelSync.jsonRpcCode, -32603)
+  assert.equal(state.authorized, false, 'unverified catalogs must not authorize capabilities')
+  const before = calls.length
+  assert.deepEqual({ ...await sync() }, { ...failure })
+  assert.equal(calls.length, before)
+})
+
+test('same-version errors from the old helper revalidate and refresh before recovering', async () => {
+  const { state, window, calls, sync, settings } = nativeSyncFixture()
+  state.needsReload = false
+  Object.assign(settings, {
+    models: ['gpt-owned'], modelSettings: { 'gpt-owned': { serviceTier: null } },
+  })
+  state.catalog = [{ model: 'gpt-owned', serviceTiers: [] }]
+  state.threads = { owned: { modelProvider: 'yisama', model: 'gpt-owned', status: { type: 'idle' } } }
+  window.__yisamaNativeModelSync = { version: settings.version, status: 'error', stage: 'thread-settings' }
+  state.onThreadRead = () => assert.equal(state.invalidations, 1)
+  assert.equal((await sync()).status, 'synced')
+  assert.equal(calls.filter((method) => method === 'account/login/start').length, 1)
+  assert.equal(calls.filter((method) => method === 'model/list').length, 1)
+  assert.equal(state.updates.length, 1)
 })
 
 test('extra native models cannot substitute for required models or their capabilities', async () => {
@@ -1031,10 +1329,11 @@ test('Fast-only synchronization preserves the catalog, query cache, and owned th
   })
   state.catalog = [{ model: 'gpt-owned', serviceTiers: [{ id: 'priority' }], defaultServiceTier: 'priority' }]
   state.threads = {
-    owned: { modelProvider: 'yisama', model: 'gpt-owned', status: { type: 'active' } },
+    owned: { modelProvider: 'yisama', model: 'gpt-owned', status: { type: 'idle' } },
     foreign: { modelProvider: 'personal', model: 'gpt-personal' },
   }
   assert.equal((await sync()).status, 'synced')
+  state.threads.owned.status.type = 'active'
   for (const [index, serviceTier] of [null, 'priority', null].entries()) {
     settings.version = `tier-${index}`
     settings.fastEnabled = serviceTier === 'priority'
@@ -1042,22 +1341,25 @@ test('Fast-only synchronization preserves the catalog, query cache, and owned th
     const result = await sync()
     assert.equal(result.status, 'synced')
     assert.equal(result.reloadNativeFast, undefined)
-    assert.equal(state.updates.length, 1, 'a Fast click must not walk every loaded thread')
+    assert.equal(state.updates.length, 0, 'a Fast click must not walk every loaded thread')
     assert.equal(calls.filter((method) => method === 'account/login/start').length, 1,
       'a Fast click must not log in again')
     assert.equal(calls.filter((method) => method === 'model/list').length, 1)
     assert.equal(state.invalidations, 1, 'a Fast click must not refetch models or invalidate the config cache')
   }
-  assert.equal(state.updates.length, 1, 'other providers are never updated')
+  assert.equal(state.updates.length, 0, 'capable conversations and other providers are never updated')
   assert.equal(calls.filter((method) => method === 'getAuthStatus').length, 4)
   assert.equal(window.__yisamaNativeModelSync.catalogVersion, settings.catalogVersion)
   settings.catalogVersion = 'catalog-b'
   settings.version = 'catalog-b'
+  settings.modelSettings['gpt-owned'] = { fastAvailable: false, serviceTier: null }
+  state.catalog = [{ model: 'gpt-owned', serviceTiers: [] }]
+  state.threads.owned.status.type = 'idle'
   assert.equal((await sync()).status, 'synced')
   assert.equal(calls.filter((method) => method === 'account/login/start').length, 2,
     'an actual route or catalog change still requires full synchronization')
   assert.equal(state.invalidations, 2)
-  assert.equal(state.updates.length, 2, 'a real catalog change still reconciles owned threads')
+  assert.equal(state.updates.length, 1, 'removing capability still clears unsupported owned threads')
   assert.deepEqual({ ...state.updates.at(-1) },
     { threadId: 'owned', model: 'gpt-owned', serviceTier: null })
 
@@ -1106,7 +1408,7 @@ test('Fast-only revisions do not scan active sessions when native controls are a
 test('catalog switches preserve a thread model that is temporarily outside the group', async () => {
   const { state, sync, settings } = nativeSyncFixture()
   state.needsReload = false
-  state.threads = { conversation: { modelProvider: 'yisama', model: 'gpt-owned' } }
+  state.threads = { conversation: { modelProvider: 'yisama', model: 'gpt-owned', status: { type: 'idle' } } }
   state.catalog = [{ model: 'gpt-owned', serviceTiers: [], defaultServiceTier: null }]
   Object.assign(settings, {
     catalogVersion: 'group-a', version: 'group-a', model: 'gpt-owned', models: ['gpt-owned'],
@@ -1234,7 +1536,29 @@ test('a blocked or failed explicit reload is consumed and cannot run later witho
   }
 })
 
-test('incompatible native Fast resources cannot cause a renderer reload loop', async () => {
+test('unsupported renderer controls never acknowledge a synchronized or Fast-only configuration', async () => {
+  for (const previous of [null, 'same-version', 'fast-only']) {
+    const { state, window, sync, settings } = nativeSyncFixture()
+    state.needsReload = false
+    let cancelled = false
+    window.__yisamaNativeStartup = { cancel() { cancelled = true } }
+    window.__yisamaNativeAdapterUnsupported = true
+    settings.catalogVersion = 'verified-catalog'
+    if (previous) window.__yisamaNativeModelSync = {
+      version: previous === 'same-version' ? settings.version : 'previous-version',
+      catalogVersion: settings.catalogVersion, status: 'synced',
+    }
+    window.__yisamaNativeFastSourceReady = true
+    window.__yisamaNativeReasoningSourceReady = true
+    const result = await sync()
+    assert.equal(result.status, 'unsupported', String(previous))
+    assert.equal(result.reloadNativeFast, undefined)
+    assert.equal(state.nativeSync, 'unsupported')
+    assert.equal(cancelled, true)
+  }
+})
+
+test('incompatible native Fast resources cannot cause a renderer reload loop or report success', async () => {
   const calls = []
   const reports = []
   const target = new AssistantTarget({}, null, { report: (message) => reports.push(message), connectionFactory: () => ({
@@ -1249,7 +1573,7 @@ test('incompatible native Fast resources cannot cause a renderer reload loop', a
   target.mainFrameId = 'main'
   target.contexts.set(1, { auxData: { isDefault: true, frameId: 'main' } })
   assert.equal((await target.syncModels({})).status, 'pending')
-  assert.equal((await target.syncModels({})).status, 'synced')
+  assert.equal((await target.syncModels({})).status, 'unsupported')
   assert.equal(calls.filter((method) => method === 'Page.reload').length, 1)
   // The single reload bypasses modules cached from an earlier adapter.
   assert.deepEqual(calls.slice(calls.indexOf('Page.reload') - 2, calls.indexOf('Page.reload') + 1),
@@ -1421,23 +1745,47 @@ test('restart executes a real hidden PowerShell process and observes its result 
   t.after(() => fs.rm(directory, { recursive: true, force: true }))
   const script = path.join(directory, 'isolated launcher.ps1')
   const marker = path.join(directory, 'executed.txt')
+  const codexHome = path.join(directory, 'custom codex home')
+  const pluginData = path.join(directory, 'custom plugin data')
   await fs.writeFile(script, isolatedRestartPrelude +
     `if (-not $Restart) { exit 7 }\n` +
     `[IO.File]::WriteAllText('${marker.replaceAll("'", "''")}', ` +
-    `(@{restart=[bool]$Restart;installer=$UpdateInstaller;sha256=$UpdateSha256} | ConvertTo-Json -Compress))\nexit 0\n`, 'utf8')
+    `(@{restart=[bool]$Restart;installer=$UpdateInstaller;sha256=$UpdateSha256;` +
+    `codexHome=$env:CODEX_HOME;pluginData=$env:PLUGIN_DATA} | ConvertTo-Json -Compress))\nexit 0\n`, 'utf8')
   const launch = (executable, args, options) => {
     const replaced = [...args]
     replaced[replaced.indexOf('-File') + 1] = script
-    return spawn(executable, replaced, options)
+    return spawn(executable, replaced, { ...options,
+      env: { ...process.env, CODEX_HOME: codexHome, PLUGIN_DATA: pluginData } })
   }
   await restartCodex(launch)
-  assert.deepEqual(JSON.parse(await fs.readFile(marker, 'utf8')), { restart: true, installer: '', sha256: '' })
+  assert.deepEqual(JSON.parse(await fs.readFile(marker, 'utf8')),
+    { restart: true, installer: '', sha256: '', codexHome, pluginData })
   const installer = { path: path.join(directory, "update with 'quotes'.exe"), sha256: 'a'.repeat(64) }
   await restartCodex(launch, { installer })
   assert.deepEqual(JSON.parse(await fs.readFile(marker, 'utf8')),
-    { restart: true, installer: installer.path, sha256: installer.sha256 })
+    { restart: true, installer: installer.path, sha256: installer.sha256, codexHome, pluginData })
   await fs.writeFile(script, isolatedRestartPrelude + 'exit 9\n', 'utf8')
   await assert.rejects(restartCodex(launch), /Codex could not restart/)
+})
+
+test('restart reports a rejected independent launch before any worker can close Codex', {
+  skip: process.platform !== 'win32',
+  timeout: 15000,
+}, async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'yisama-restart-rejected-'))
+  t.after(() => fs.rm(directory, { recursive: true, force: true }))
+  const missingWorker = path.join(directory, 'missing directory', 'launcher.ps1').replaceAll("'", "''")
+  const probe = path.join(directory, 'probe.ps1')
+  await fs.writeFile(probe, isolatedRestartPrelude +
+    `Start-IndependentLauncher -ScriptPath '${missingWorker}' -Restart\n`, 'utf8')
+  await assert.rejects(promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive',
+    '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', probe], { windowsHide: true, timeout: 10000 }),
+  (error) => {
+    assert.match(error.stderr, /WMI code [1-9][0-9]*/)
+    assert.match(error.stderr, /Codex was not closed/)
+    return true
+  })
 })
 
 test('restart launcher can open a new process after an installer terminates its calling helper', {
@@ -1495,6 +1843,122 @@ test('restart launcher can open a new process after an installer terminates its 
   assert.doesNotThrow(() => process.kill(started.pid, 0))
 })
 
+test('restart survives closing the desktop process job, not only its calling helper', {
+  skip: process.platform !== 'win32',
+  timeout: 30000,
+}, async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'yisama-restart-desktop-job-'))
+  const result = path.join(directory, 'desktop.json')
+  const worker = path.join(directory, 'worker.json')
+  const gate = path.join(directory, 'assigned')
+  const closing = path.join(directory, 'closing')
+  const quote = (value) => "'" + value.replaceAll("'", "''") + "'"
+  t.after(async () => {
+    for (const file of [result, worker]) {
+      const saved = await fs.readFile(file, 'utf8').then(JSON.parse).catch(() => null)
+      if (saved?.pid) {
+        try { process.kill(saved.pid) } catch (error) { if (error.code !== 'ESRCH') throw error }
+      }
+    }
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 3 })
+  })
+  const desktop = path.join(directory, 'desktop.mjs')
+  await fs.writeFile(desktop, `import fs from 'node:fs'\n` +
+    `fs.writeFileSync(${JSON.stringify(result)}, JSON.stringify({pid:process.pid}))\nsetInterval(() => {}, 1000)\n`, 'utf8')
+  const script = path.join(directory, 'launcher.ps1')
+  await fs.writeFile(script, isolatedRestartPrelude +
+    `[IO.File]::WriteAllText(${quote(worker)}, (@{pid=$PID} | ConvertTo-Json -Compress))\n` +
+    `[IO.File]::WriteAllText(${quote(closing)}, 'closing')\nStart-Sleep -Milliseconds 1000\n` +
+    `Start-Process -FilePath ${quote(process.execPath)} -ArgumentList ('"' + ${quote(desktop)} + '"') -WindowStyle Hidden\n`,
+  'utf8')
+  const driver = path.join(directory, 'driver.mjs')
+  await fs.writeFile(driver, `import fs from 'node:fs'\nimport {spawn} from 'node:child_process'\n` +
+    `import {setTimeout as delay} from 'node:timers/promises'\n` +
+    `import {restartCodex} from ${JSON.stringify(new URL('./codex-assistant.mjs', import.meta.url).href)}\n` +
+    `while (!fs.existsSync(${JSON.stringify(gate)})) await delay(20)\n` +
+    `await restartCodex((executable, args, options) => {\n` +
+    `  args[args.indexOf('-File') + 1] = ${JSON.stringify(script)}\n  return spawn(executable, args, options)\n})\n`,
+  'utf8')
+  const probe = path.join(directory, 'desktop-job.ps1')
+  await fs.writeFile(probe, `
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+public static class DesktopJob {
+    [StructLayout(LayoutKind.Sequential)]
+    public struct BasicLimits {
+        public long ProcessTime, JobTime;
+        public uint Flags;
+        public UIntPtr MinWorkingSet, MaxWorkingSet;
+        public uint ActiveProcesses;
+        public UIntPtr Affinity;
+        public uint Priority, Scheduling;
+    }
+    [StructLayout(LayoutKind.Sequential)]
+    public struct ExtendedLimits {
+        public BasicLimits Basic;
+        public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes;
+        public UIntPtr ProcessMemory, JobMemory, PeakProcessMemory, PeakJobMemory;
+    }
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern IntPtr CreateJobObject(IntPtr attributes, string name);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool SetInformationJobObject(IntPtr job, int kind, ref ExtendedLimits limits, uint size);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
+    [DllImport("kernel32.dll")]
+    public static extern bool CloseHandle(IntPtr handle);
+    public static IntPtr Create() {
+        var job = CreateJobObject(IntPtr.Zero, null);
+        if (job == IntPtr.Zero) throw new Win32Exception();
+        var limits = new ExtendedLimits();
+        limits.Basic.Flags = 0x2000;
+        if (!SetInformationJobObject(job, 9, ref limits, (uint)Marshal.SizeOf(limits))) {
+            var error = new Win32Exception();
+            CloseHandle(job);
+            throw error;
+        }
+        return job;
+    }
+}
+'@
+$job = [DesktopJob]::Create()
+$caller = $null
+try {
+    $caller = Start-Process -FilePath ${quote(process.execPath)} -ArgumentList ('"' + ${quote(driver)} + '"') -WindowStyle Hidden -PassThru
+    if (-not [DesktopJob]::AssignProcessToJobObject($job, $caller.Handle)) {
+        throw [ComponentModel.Win32Exception]::new()
+    }
+    [IO.File]::WriteAllText(${quote(gate)}, 'assigned')
+    $deadline = [DateTime]::UtcNow.AddSeconds(10)
+    while (-not (Test-Path -LiteralPath ${quote(closing)})) {
+        if ([DateTime]::UtcNow -ge $deadline) { throw 'The isolated restart did not request desktop closure.' }
+        Start-Sleep -Milliseconds 20
+    }
+    [DesktopJob]::CloseHandle($job) | Out-Null
+    $job = [IntPtr]::Zero
+    $caller.WaitForExit()
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    while (-not (Test-Path -LiteralPath ${quote(result)}) -and [DateTime]::UtcNow -lt $deadline) {
+        Start-Sleep -Milliseconds 20
+    }
+    @{ callerExited=$caller.HasExited; reopened=(Test-Path -LiteralPath ${quote(result)}) } | ConvertTo-Json -Compress
+}
+finally {
+    if ($job -ne [IntPtr]::Zero) { [DesktopJob]::CloseHandle($job) | Out-Null }
+    if ($caller) { $caller.Dispose() }
+}
+`, 'utf8')
+  const { stdout } = await promisify(execFile)('powershell.exe', ['-NoProfile', '-NonInteractive',
+    '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', probe], { windowsHide: true, timeout: 25000 })
+  assert.deepEqual(JSON.parse(stdout), { callerExited: true, reopened: true },
+    'the process responsible for reopening Codex must survive teardown of the old desktop job')
+  const started = JSON.parse(await fs.readFile(result, 'utf8'))
+  assert.doesNotThrow(() => process.kill(started.pid, 0))
+})
+
 test('Codex start time uses the verified desktop PID without WMI or a visible shell', {
   skip: process.platform !== 'win32',
 }, async () => {
@@ -1534,13 +1998,13 @@ function makeConnectionFactory({ state = closedPanel, onEnable, syncStatus, rest
             onEnable?.(onEvent)
           }
           if (method === 'Page.addScriptToEvaluateOnNewDocument') return { identifier: `script-${connections.length}` }
-          if (method === 'Runtime.evaluate' && params.expression.startsWith('(async function syncNativeModels')) {
+          if (method === 'Runtime.evaluate' && params.expression.startsWith(`(${syncNativeModels.toString()})`)) {
             return { result: { value: { status: syncStatus } } }
           }
-          if (method === 'Runtime.evaluate' && params.expression.startsWith('(async function codexRestartBlocker')) {
+          if (method === 'Runtime.evaluate' && params.expression.startsWith(`(${codexRestartBlocker.toString()})`)) {
             return { result: { value: typeof restartBlocker === 'function' ? restartBlocker() : restartBlocker } }
           }
-          if (method === 'Runtime.evaluate' && params.expression.startsWith('(async function inspectNativeControls')) {
+          if (method === 'Runtime.evaluate' && params.expression.startsWith(`(${inspectNativeControls.toString()})`)) {
             return { result: { value: nativeCheck } }
           }
           if (method === 'Runtime.evaluate' && params.expression.includes('runtime.startNativeRepair()')) {
@@ -1773,7 +2237,7 @@ test('restore restarts only after its successful reply and never resynchronizes 
       call.params.expression.includes('"id":1,"ok":true'))
     assert.notEqual(reply, -1, 'the logout result must reach the panel before restarting')
     const laterSyncs = calls.slice(reply + 1).filter((call) =>
-      call.method === 'Runtime.evaluate' && call.params.expression.startsWith('(async function syncNativeModels'))
+      call.method === 'Runtime.evaluate' && call.params.expression.startsWith(`(${syncNativeModels.toString()})`))
     assert.ok(laterSyncs.every((call) => call.params.expression.endsWith('(null)')),
       'restoration must never log back in using the account cached in Codex')
     assert.deepEqual(result, expected)
@@ -1887,6 +2351,17 @@ test('hidden and read-only fields do not falsely prevent restarting', async () =
   }
 })
 
+test('browser authorization blocks restart without issuing native account requests', async () => {
+  const { window, calls } = nativeSyncFixture()
+  window.__yisamaInfiniteAssistant.snapshot = () => ({ loggedIn: false, open: false, oauthPending: true })
+  const blocker = await runInNewContext(`(${codexRestartBlocker.toString()})()`, {
+    window, location: { href: CODEX_PAGE }, crypto: webcrypto, setTimeout, clearTimeout,
+    document: { querySelectorAll: () => [] },
+  })
+  assert.equal(blocker, 'busy')
+  assert.equal(calls.length, 0)
+})
+
 test('a launcher failure reaches the still-mounted panel and permits a second restart attempt', async () => {
   let send
   let attempts = 0
@@ -1965,6 +2440,34 @@ test('only manual diagnostic requests call the model; self-check never starts a 
       assert.match(expressions, /"billing":"account"/)
       assert.doesNotMatch(expressions, /"cost":0/)
     }
+  }
+})
+
+test('ready native controls never call the model or start a repair for manual diagnostic requests', async () => {
+  for (const action of ['codexCheck', 'codexRepair']) {
+    let send
+    let polls = 0
+    let modelCalls = 0
+    const { factory, connections } = makeConnectionFactory({
+      nativeCheck: { status: 'ready', canRepair: false, fast: true, ultra: true },
+      onEnable: (event) => { send = event },
+    })
+    await runAssistant(assistantOptions({
+      connectionFactory: factory, isRunning: () => ++polls <= 5,
+      nativeConfiguration: async () => diagnosticSettings,
+      diagnose: async () => { modelCalls++; return { summary: '', repair: false } },
+      onReady() {
+        send({ method: 'Runtime.bindingCalled', params: {
+          name: 'yisamaAssistantCommand', executionContextId: 1,
+          payload: JSON.stringify({ id: 53, action, ...(action === 'codexRepair' ? { confirmed: true } : {}) }),
+        } })
+      },
+    }))
+    assert.equal(modelCalls, 0, action)
+    const expressions = connections[0].calls.map((call) => call.params?.expression || '').join('\n')
+    assert.match(expressions, /"status":"ready"/)
+    assert.doesNotMatch(expressions, /"billing":"account"|runtime\.startNativeRepair\(\)/)
+    assert.equal(connections[0].calls.some((call) => call.method === 'Page.reload'), false)
   }
 })
 
@@ -2060,7 +2563,7 @@ test('invalid update markers never reload the helper', async () => {
 })
 
 test('only verified native synchronization acknowledges the pending configuration', async () => {
-  for (const syncStatus of ['synced', 'error', 'account-change']) {
+  for (const syncStatus of ['synced', 'error', 'account-change', 'unsupported', 'pending']) {
     const { factory } = makeConnectionFactory({ syncStatus })
     const acknowledgments = []
     let polls = 0
@@ -2230,4 +2733,10 @@ test('local CDP transport exchanges commands and binding events with an isolated
   })
   assert.deepEqual(await assistant.reloadState(), { open: false, busy: false, unsent: true },
     'closing the panel must still preserve an unsent login draft')
+  await connection.call('Runtime.evaluate', {
+    expression: `document.querySelector('input').value = '';
+      window.__yisamaInfiniteAssistant.snapshot = () => ({ loggedIn: false, open: false, oauthPending: true });`,
+  })
+  assert.deepEqual(await assistant.reloadState(), { open: false, busy: true, unsent: false },
+    'a closed panel cannot allow a helper update to interrupt browser authorization')
 })
