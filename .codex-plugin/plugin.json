@@ -1,12 +1,12 @@
 {
   "name": "yisama-infinite-assistant",
   "description": "与官方中转站账号互通，登录后自动准备 Codex，支持切换分组、查看余额和开启 Fast。",
-  "version": "0.2.8",
+  "version": "1.2.8",
   "skills": "./skills/",
   "interface": {
     "displayName": "yisama 无限助手",
     "shortDescription": "登录后自动配置 Codex 并开启 Fast。",
-    "longDescription": "使用官方中转站账号登录，选择 All 或具体分组，查看账户余额、自定义充值、切换模型和思考等级，支持模型可选择 Ultra。自动开启 Fast，支持线路按 1.5x 计费。",
+    "longDescription": "使用官方中转站账号登录，选择 All 或具体分组，查看账户余额、自定义充值、切换模型和思考等级，支持模型可选择 Ultra。Fast 的倍率由本站按模型提供，结算以实际确认的服务档位为准。",
     "developerName": "Yi-sama",
     "category": "Developer tools",
     "capabilities": [
