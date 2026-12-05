@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
@@ -47,4 +48,34 @@ test('startup diagnostic reports a missing installation without creating files',
   assert.match(stdout, /No application files, settings or processes were changed/)
   assert.doesNotMatch(stdout, /Check could not finish/)
   await assert.rejects(fs.stat(missing), { code: 'ENOENT' })
+})
+
+test('startup diagnostic finds current and historical logs without printing their contents', windowsOnly, async (t) => {
+  const tmp = await fs.realpath(os.tmpdir())
+  const root = await fs.mkdtemp(path.join(tmp, 'yisama-startup-diagnostic-'))
+  t.after(async () => {
+    const resolved = await fs.realpath(root)
+    assert.equal(path.dirname(resolved), tmp)
+    await fs.rm(resolved, { recursive: true, force: true })
+  })
+  const startup = path.join(root, 'diagnostics', 'startup')
+  const legacy = path.join(startup, 'legacy')
+  await fs.mkdir(legacy, { recursive: true })
+  for (const file of [
+    path.join(startup, 'launcher.stderr.log'),
+    path.join(legacy, 'restart-10.log'),
+    path.join(root, 'assistant-11.stderr.log'),
+    path.join(root, 'unrelated.log'),
+  ]) await fs.writeFile(file, 'not displayed by the diagnostic', 'utf8')
+
+  const { stdout } = await run('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+    '-File', script, '-NoPause', '-InstallRoot', root,
+  ], { windowsHide: true })
+  assert.ok(stdout.includes(`Startup log folder: ${startup}`))
+  assert.match(stdout, /Startup logs found: 3\b/)
+  assert.match(stdout, /Log: launcher\.stderr\.log/)
+  assert.match(stdout, /Log: restart-10\.log/)
+  assert.match(stdout, /Log: assistant-11\.stderr\.log/)
+  assert.doesNotMatch(stdout, /unrelated\.log|not displayed by the diagnostic/)
 })

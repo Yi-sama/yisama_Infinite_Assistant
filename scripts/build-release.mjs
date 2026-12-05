@@ -3,6 +3,7 @@ import fs from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { build } from 'esbuild'
+import { verifyForkPayload } from './verify-fork-runtime.mjs'
 
 const repository = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const BUNDLED_ENTRIES = Object.freeze([
@@ -105,6 +106,15 @@ async function main({ sourceRoot, outputRoot }) {
     )),
   }
   await fs.writeFile(path.join(outputRoot, 'release-manifest.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8')
+  // Validate the minified entry before any installer can consume this payload.
+  const modules = path.join(outputRoot, 'node_modules')
+  const linked = !(await exists(modules))
+  if (linked) await fs.symlink(path.join(sourceRoot, 'node_modules'), modules, process.platform === 'win32' ? 'junction' : 'dir')
+  try {
+    await verifyForkPayload(path.join(outputRoot, 'scripts', 'codex-assistant.mjs'))
+  } finally {
+    if (linked) await fs.unlink(modules)
+  }
 }
 
 try {

@@ -45,12 +45,34 @@ export function adaptNativeI18nSource(source) {
 const NATIVE_FEATURE_GATES = ['410065390', '410262010', '1506311413']
 
 export function adaptNativeGateSource(source) {
-  let patched = source
+  let patched = adaptNativeForkSource(source)
   for (const gate of NATIVE_FEATURE_GATES) {
     const call = new RegExp(String.raw`([\w$]+|\(0,[\w$]+\.[\w$]+\))\(["\x60]${gate}["\x60]\)`, 'g')
     if ([...patched.matchAll(call)].length === 1) patched = patched.replace(call, '$1(!0)')
   }
   return patched + '\nwindow.__yisamaNativeGatesSourceReady=true;\n'
+}
+
+// Supply the native placement snapshot before the desktop repeats the experiment read.
+export function adaptNativeForkSource(source) {
+  if (source.includes('/*yisama-fork-placement-v1*/')) return source
+  const identifier = String.raw`[\w$]+`
+  const unique = (pattern) => {
+    const matches = [...source.matchAll(new RegExp(pattern, 'g'))]
+    return matches.length === 1 ? matches[0] : null
+  }
+  const account = unique(String.raw`(${identifier})=(${identifier})\((${identifier}),\(\{get:(${identifier})\}\)=>\{[^{}]{0,650}authenticatedAccountId[^{}]{0,100}\}\),(${identifier})=\2\(\3,\(\{get:(${identifier})\}\)=>\6\(\1\)!=null\),(${identifier})=\2\(\3,\(\{get:(${identifier})\}\)=>\8\(\5\)\)`)
+  const gate = unique(String.raw`(${identifier})=(${identifier})\((${identifier}),\(\{get:(${identifier})\}\)=>\4\(${identifier},["\x60]68267662["\x60]\)\)`)
+  const storage = unique(String.raw`function (${identifier})\(e,t\)\{return typeof window>["\x60]u["\x60]\?t:\(${identifier}\(\),(${identifier})\.has\(e\)\?\2\.get\(e\):t\)\}`)
+  const placement = unique(String.raw`function (${identifier})\(e,t\)\{let n=e\.readSetting\(["\x60]sidebarCustomSectionsEnabled["\x60]\),r=e\.readSetting\(["\x60]useAppServerCustomSections["\x60]\);`)
+  const entry = unique(String.raw`,readResumeInputs:(${identifier})\.readResumeInputs\?\?(${identifier})\((${identifier}),(${identifier})\),sourceTitle:(${identifier}),afterConversationCreated:`)
+  if (!account || !gate || !storage || !placement || !entry) return source
+  const [, params, , scope] = entry
+  const snapshot = `${placement[1]}({readSetting:key=>(key==="sidebarCustomSectionsEnabled"?` +
+    `${scope}.get(${account[7]}):${scope}.get(${gate[1]}))??false,` +
+    `storage:{readValue:${storage[1]}},accountId:()=>${scope}.get(${account[1]})},${params}.sourceConversationId).placement`
+  const field = `,placement:/*yisama-fork-placement-v1*/${params}.placement??(${params}.ephemeral||${params}.sideConversation?void 0:${snapshot})`
+  return source.slice(0, entry.index) + field + source.slice(entry.index)
 }
 
 // Branching a chat waits for the permission-refresh experiment. Without remote
@@ -79,11 +101,15 @@ export function adaptNativeRuntimeSource(source) {
 // all-off assignments Codex itself uses when experiments load without values.
 export function installHostFallback(host) {
   const evaluations = host?.statsigEvaluations
-  if (!evaluations || evaluations.__yisamaFallback) return host
+  if (!evaluations || evaluations.__yisamaFallbackVersion === 2) return host
   const startedAt = Date.now()
-  const late = () => Date.now() - startedAt > 10000
+  const identityKeys = ['userId', 'accountId', 'authMethod', 'stableId']
+  let publication = null
+  let pendingSince = startedAt
+  let timer
+  const late = () => Date.now() - pendingSince > 10000
   const defaults = () => ({
-    identity: { userId: null, accountId: null, authMethod: null, stableId: null },
+    identity: Object.fromEntries(identityKeys.map((key) => [key, publication?.[key] ?? null])),
     values: { experimentalFeatureGates: {}, toolCatalog: { restrictedGates: {}, gates: {}, configs: {} },
       permissionRefresh: false, personality: {}, instructions: {} },
     defaultEnableFeatures: {},
@@ -91,6 +117,27 @@ export function installHostFallback(host) {
   const wrapped = new Proxy(evaluations, {
     get(target, key) {
       if (key === '__yisamaFallback') return true
+      if (key === '__yisamaFallbackVersion') return 2
+      if (key === 'publish') {
+        return (value, ...args) => {
+          clearTimeout(timer)
+          const pending = value != null && value.payload === undefined &&
+            identityKeys.every((key) => Object.hasOwn(value, key))
+          if (!pending || !identityKeys.every((key) => value[key] === publication?.[key])) pendingSince = Date.now()
+          publication = pending ? value : null
+          const result = target.publish(value, ...args)
+          if (pending) {
+            // Publish native empty assignments so the desktop process becomes ready too.
+            timer = setTimeout(async () => {
+              if (publication !== value) return
+              try { await target.publish({ ...value, payload: null }, ...args) }
+              catch { console.warn('yisama: could not publish local execution defaults.') }
+            }, Math.max(0, 10000 - (Date.now() - pendingSince)))
+            timer?.unref?.()
+          }
+          return result
+        }
+      }
       if (key === 'readExecutionAssignments') {
         return async (...args) => (await target.readExecutionAssignments(...args)) ?? (late() ? defaults() : null)
       }
@@ -98,7 +145,7 @@ export function installHostFallback(host) {
         return async (...args) => (await target.hasReadyExecutionAssignments(...args)) || late()
       }
       const value = Reflect.get(target, key, target)
-      return typeof value === 'function' ? value.bind(target) : value
+      return typeof value === 'function' ? (...args) => Reflect.apply(value, target, args) : value
     },
   })
   try {

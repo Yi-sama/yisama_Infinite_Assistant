@@ -82,9 +82,11 @@ $function = $ast.Find({ param($node) $node -is [Management.Automation.Language.F
     $node.Name -eq 'Get-LauncherErrorText' }, $true)
 Invoke-Expression $function.Extent.Text
 $dataRoot = 'TESTROOT'
+$launcherLog = 'TESTROOT\\diagnostics\\startup\\launcher.stderr.log'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 Get-LauncherErrorText 'The installed Codex desktop executable was not found.'
 Get-LauncherErrorText 'something unexpected'
+Get-LauncherErrorText 'The yisama assistant did not become ready. See assistant-123.stderr.log.'
 `
 
 test('launcher error dialog names the real failure reason', {
@@ -99,7 +101,9 @@ test('launcher error dialog names the real failure reason', {
     '-File', probe, '-Launcher', launcher], { windowsHide: true })
   assert.match(stdout, /没有找到已安装的 Codex 桌面版/)
   assert.match(stdout, /无法启动 yisama：something unexpected/)
-  assert.match(stdout, /详细记录：TESTROOT.launcher\.stderr\.log/)
+  assert.match(stdout, /Codex 启动后，无限助手未能连接到窗口/)
+  assert.match(stdout, /详细记录：TESTROOT\\diagnostics\\startup\\launcher\.stderr\.log/)
+  assert.doesNotMatch(stdout, /assistant-123\.stderr\.log/)
 })
 
 // Loads only Get-FreeLoopbackPort and Wait-DebugPort: Store Codex started through app
@@ -329,6 +333,7 @@ const RESTART_PROBE = `
 param([string]$Launcher, [string]$Root, [string]$Node, [string]$Scenario)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $ast = [Management.Automation.Language.Parser]::ParseFile($Launcher, [ref]$null, [ref]$null)
 foreach ($assignment in $ast.EndBlock.Statements | Where-Object {
     $_ -is [Management.Automation.Language.AssignmentStatementAst] -and $_.Left.Extent.Text -eq '$env:PSModulePath'
@@ -338,6 +343,8 @@ foreach ($definition in $ast.FindAll({ param($n)
 }, $true)) { Invoke-Expression $definition.Extent.Text }
 $appRoot = $Root
 $dataRoot = $Root
+$startupLogRoot = Join-Path $dataRoot 'diagnostics\\startup'
+$launcherLog = Join-Path $startupLogRoot 'launcher.stderr.log'
 $endpointFile = Join-Path $Root 'endpoint.json'
 $runtime = $Node
 $assistantScript = Join-Path $Root 'assistant.mjs'
@@ -354,11 +361,13 @@ if ($Scenario -like 'update-*-failure') {
     $UpdateSha256 = (Get-FileHash -LiteralPath $UpdateInstaller -Algorithm SHA256).Hash.ToLowerInvariant()
 }
 $startupTimeoutSeconds = 5
+$assistantStartupTimeoutSeconds = 2
 $codexExitTimeoutSeconds = 2
 $script:codexDesktop = $null
 $script:newProcess = $null
 $script:helperProcess = $null
 $script:warningAfterReopen = $false
+$script:dialog = ''
 $script:automaticInstalled = $false
 $script:oldProcess = $null
 if ($Restart) {
@@ -368,7 +377,8 @@ if ($Restart) {
 }
 $script:status = 'running'
 function Read-SelectedCodex {
-    return @{ source = 'portable'; executable = (Join-Path $env:LOCALAPPDATA 'Programs\\Codex\\ChatGPT.exe') }
+    $source = if ($Scenario -eq 'startup-store-timeout') { 'msix' } else { 'portable' }
+    return @{ source = $source; executable = (Join-Path $env:LOCALAPPDATA 'Programs\\Codex\\ChatGPT.exe') }
 }
 function Get-CodexDesktopProcesses {
     foreach ($process in @($script:oldProcess, $script:newProcess)) {
@@ -413,14 +423,24 @@ function Start-Process {
 }
 function Start-CodexDesktopExecutable {
     param([string]$Executable, [string]$LogPath)
+    if ($Scenario -eq 'startup-store-timeout') { throw [InvalidOperationException]::new('Access denied (test).') }
     $script:newProcess = Microsoft.PowerShell.Management\\Start-Process -FilePath $Node -ArgumentList @(
         (Quote-StartArgument (Join-Path $Root 'desktop.mjs')), 'new'
     ) -RedirectStandardError $LogPath -WindowStyle Hidden -PassThru
     return $script:newProcess
 }
+function Start-CodexStoreApp {
+    param([string[]]$Arguments)
+    $port = ($Arguments | Where-Object { $_ -like '--remote-debugging-port=*' }) -replace '^.*=', ''
+    $script:newProcess = Microsoft.PowerShell.Management\\Start-Process -FilePath $Node -ArgumentList @(
+        (Quote-StartArgument (Join-Path $Root 'desktop.mjs')), 'new', $port
+    ) -WindowStyle Hidden -PassThru
+    return $script:newProcess
+}
 function Confirm-LauncherAction { throw 'Unexpected interactive confirmation in isolated restart.' }
 function Show-LauncherError {
     param([string]$Message)
+    $script:dialog = $Message
     if ($Scenario -eq 'startup-missing-records' -and $Message -cne 'legacy-rollout-files-missing') {
         throw 'The launcher replaced the specific missing-record warning.'
     }
@@ -444,8 +464,9 @@ finally {
     @{
         oldAlive = $oldAlive; newAlive = $newAlive
         endpointMatches = ($null -ne $endpoint -and $script:newProcess -and $endpoint.processId -eq $script:newProcess.Id)
-        assistantReady = @(Get-ChildItem -LiteralPath $Root -Filter 'assistant-*.stdout.log' |
+        assistantReady = @(Get-ChildItem -LiteralPath $startupLogRoot -Filter 'assistant-*.stdout.log' |
             Select-String -Pattern '"ready":true').Count -gt 0
+        dialog = $script:dialog
         warningAfterReopen = $script:warningAfterReopen
         localChecked = (Test-Path -LiteralPath (Join-Path $Root 'checked-local'))
         automaticChecked = (Test-Path -LiteralPath (Join-Path $Root 'checked-update'))
@@ -460,13 +481,24 @@ finally {
 for (const scenario of ['normal', 'image-failure', 'missing-executable', 'missing-assistant',
   'wallpaper-failure', 'update-launch-failure', 'update-exit-failure',
   'startup-current', 'startup-update', 'startup-offline', 'startup-invalid-update', 'startup-local-failure',
-  'startup-missing-records', 'startup-image-failure', 'startup-replaced-skill']) {
+  'startup-missing-records', 'startup-image-failure', 'startup-replaced-skill', 'startup-store-timeout']) {
   test(`launcher restart completes or preserves the running desktop: ${scenario}`, {
     skip: process.platform !== 'win32' && 'Windows launcher only.',
     timeout: 30000,
   }, async (t) => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'yisama-restart-flow-'))
     t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 3 }))
+    const logRoot = path.join(root, 'diagnostics', 'startup')
+    const legacyRoot = path.join(logRoot, 'legacy')
+    const legacyLogs = ['launcher.stderr.log', 'assistant-73.stdout.log',
+      'codex-launch-abcdef0123456789abcdef0123456789.stderr.log', 'restart-73.log']
+    if (scenario === 'normal') {
+      await fs.mkdir(legacyRoot, { recursive: true })
+      for (const name of [...legacyLogs, 'assistant-73.stderr.log', 'unrelated.log']) {
+        await fs.writeFile(path.join(root, name), `previous ${name}\n`, 'utf8')
+      }
+      await fs.writeFile(path.join(legacyRoot, 'assistant-73.stderr.log'), 'already archived\n', 'utf8')
+    }
     await fs.writeFile(path.join(root, 'desktop.mjs'), `
 import http from 'node:http'
 import fs from 'node:fs'
@@ -476,8 +508,8 @@ if (${JSON.stringify(scenario)} === 'startup-replaced-skill') {
   fs.writeFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'simulated-skill'), 'refreshed official')
 }
 const server = http.createServer((request, response) => response.end('{}'))
-server.listen(0, '127.0.0.1', () => {
-  console.error('DevTools listening on ws://127.0.0.1:' + server.address().port + '/devtools/browser/isolated')
+server.listen(Number(process.argv[3] || 0), '127.0.0.1', () => {
+  if (!process.argv[3]) console.error('DevTools listening on ws://127.0.0.1:' + server.address().port + '/devtools/browser/isolated')
 })
 `, 'utf8')
     await fs.writeFile(path.join(root, 'image.mjs'), `
@@ -512,8 +544,10 @@ if (process.argv[2] === 'startup') {
 }
 `, 'utf8')
     if (scenario !== 'missing-assistant') {
-      await fs.writeFile(path.join(root, 'assistant.mjs'),
-        "console.log('{\"ready\":true}'); setInterval(() => {}, 1000)\n", 'utf8')
+      const output = scenario === 'startup-store-timeout'
+        ? "console.error('No Codex workspace is ready for the assistant.')"
+        : "console.log('{\"ready\":true}')"
+      await fs.writeFile(path.join(root, 'assistant.mjs'), `${output}; setInterval(() => {}, 1000)\n`, 'utf8')
     }
     if (scenario.startsWith('update-') || scenario.startsWith('startup-')) {
       const cache = path.join(root, 'yisama-infinite-assistant-cache', 'updates')
@@ -529,15 +563,39 @@ if (process.argv[2] === 'startup') {
       if (!error.stdout) throw error
       return error
     })
-    const result = JSON.parse(stdout.trim())
-    const traces = (await fs.readdir(root)).filter((name) => /^restart-\d+\.log$/.test(name))
+    const { dialog, ...result } = JSON.parse(stdout.trim())
+    const logs = await fs.readdir(logRoot)
+    const traces = logs.filter((name) => /^restart-\d+\.log$/.test(name))
     assert.equal(traces.length, scenario.startsWith('startup-') ? 0 : 1)
+    const rootLogs = (await fs.readdir(root)).filter((name) => name.endsWith('.log')).sort()
+    assert.deepEqual(rootLogs, scenario === 'normal' ? ['assistant-73.stderr.log', 'unrelated.log'] : [])
+    if (scenario === 'normal') {
+      for (const name of legacyLogs) {
+        assert.equal(await fs.readFile(path.join(legacyRoot, name), 'utf8'), `previous ${name}\n`)
+      }
+      assert.equal(await fs.readFile(path.join(legacyRoot, 'assistant-73.stderr.log'), 'utf8'), 'already archived\n')
+      assert.equal(await fs.readFile(path.join(root, 'assistant-73.stderr.log'), 'utf8'), 'previous assistant-73.stderr.log\n')
+      assert.equal(await fs.readFile(path.join(root, 'unrelated.log'), 'utf8'), 'previous unrelated.log\n')
+    }
     if (['missing-executable', 'missing-assistant'].includes(scenario)) {
       assert.equal(result.oldAlive, true, 'preflight failure must not close the existing Codex')
       assert.equal(result.newAlive, false)
-      const trace = await fs.readFile(path.join(root, traces[0]), 'utf8')
+      const trace = await fs.readFile(path.join(logRoot, traces[0]), 'utf8')
       assert.match(trace, /Failed:/)
       assert.doesNotMatch(trace, /closing the old desktop/)
+    } else if (scenario === 'startup-store-timeout') {
+      assert.equal(result.newAlive, true)
+      assert.equal(result.endpointMatches, true)
+      assert.equal(result.assistantReady, false)
+      assert.match(dialog, /Codex 启动后，无限助手未能连接到窗口/)
+      assert.ok(dialog.includes(path.join(logRoot, 'launcher.stderr.log')))
+      assert.doesNotMatch(dialog, /assistant-\d+\.stderr\.log/)
+      const log = await fs.readFile(path.join(logRoot, 'launcher.stderr.log'), 'utf8')
+      assert.match(log, /did not become ready after 2 seconds[\s\S]*route=store-activation; Codex PID=\d+; loopback port=\d+/)
+      const assistantLog = logs.find((name) => /^assistant-\d+\.stderr\.log$/.test(name))
+      assert.ok(assistantLog)
+      assert.ok(log.includes(path.join(logRoot, assistantLog)))
+      assert.match(await fs.readFile(path.join(logRoot, assistantLog), 'utf8'), /No Codex workspace is ready/)
     } else {
       assert.deepEqual(result, { oldAlive: false, newAlive: true, endpointMatches: true, assistantReady: true,
         warningAfterReopen: scenario.startsWith('update-') ||
@@ -550,12 +608,12 @@ if (process.argv[2] === 'startup') {
         ['image', 'install', '--repair'], ['image', 'install', '--repair'],
       ])
       if (scenario.includes('image-failure')) {
-        const log = await fs.readFile(path.join(root, 'launcher.stderr.log'), 'utf8')
+        const log = await fs.readFile(path.join(logRoot, 'launcher.stderr.log'), 'utf8')
         assert.match(log, /isolated image install failure/)
         assert.match(log, /image install --repair/)
       } else assert.equal(await fs.readFile(path.join(root, 'simulated-skill'), 'utf8'), 'managed imagegen')
       if (traces.length) {
-        const trace = await fs.readFile(path.join(root, traces[0]), 'utf8')
+        const trace = await fs.readFile(path.join(logRoot, traces[0]), 'utf8')
         assert.match(trace, /Prepared[\s\S]*Old desktop stopped[\s\S]*Starting Codex[\s\S]*Desktop started pid=\d+ port=\d+[\s\S]*Assistant ready pid=\d+/)
       }
     }

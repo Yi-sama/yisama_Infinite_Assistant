@@ -72,6 +72,44 @@ test('release builder emits only bundled runtime entries', async (t) => {
   assert.equal(manifest.licenseRequired, false)
 
   const bundled = await import(pathToFileURL(path.join(output, 'scripts', 'codex-assistant.mjs')).href)
+  let injectedSource
+  const target = new bundled.AssistantTarget({}, null, { connectionFactory: () => ({
+    async connect() {},
+    async call(method, params) {
+      if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'test', url: 'app://-/index.html' } } }
+      if (method === 'Page.addScriptToEvaluateOnNewDocument') {
+        injectedSource = params.source
+        return { identifier: 'test' }
+      }
+      return {}
+    },
+    close() {},
+  }) })
+  await target.install()
+  const panelStart = injectedSource.indexOf('(() => {\n    const installThreadScrollFix = ')
+  const panelEnd = injectedSource.indexOf('\n;(', panelStart)
+  assert.ok(panelStart >= 0 && panelEnd > panelStart)
+  const scrollWindow = {
+    location: { href: 'app://-/index.html' },
+    __yisamaInfiniteAssistant: { receive() {} },
+    addEventListener() {}, removeEventListener() {},
+    clearTimeout() {}, cancelAnimationFrame() {},
+  }
+  scrollWindow.top = scrollWindow
+  const scrollContext = {
+    window: scrollWindow,
+    document: {
+      body: {}, getElementById: () => ({}), querySelector: () => null,
+      addEventListener() {}, removeEventListener() {},
+    },
+    ResizeObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class { observe() {} disconnect() {} },
+  }
+  runInNewContext(injectedSource.slice(panelStart, panelEnd), scrollContext)
+  assert.equal(scrollWindow.__yisamaThreadScrollFix?.active, true,
+    'minified panel must invoke its self-contained scroll installer even when the panel already exists')
+  scrollWindow.__yisamaThreadScrollFix.dispose()
+  assert.equal(scrollWindow.__yisamaThreadScrollFix, undefined)
   assert.match(assistant, /process_attached|process_exit/)
   const diagnosticDirectory = path.join(output, 'test-diagnostics')
   // The production observer is bundled, so installation needs no extra module.
@@ -141,4 +179,21 @@ test('silent assistant-only updates retain detection, first-install consent and 
   assert.match(installer, /WizardSilent and not SelectionTested and not IsAssistantOnlyUpdate/)
   assert.match(installer, /if SelectionRunning or CodexDesktopRunning then/)
   assert.match(installer, /if not WizardSilent or \(ExpandConstant\('\{param:INSTALLCODEX\|0\}'\) <> '1'\) then/)
+})
+
+test('release building rejects a runtime that drops the fork repair', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'yisama-fork-build-test-'))
+  t.after(() => fs.rm(root, { recursive: true, force: true, maxRetries: 3 }))
+  const source = path.join(root, 'source')
+  await fs.mkdir(path.join(source, 'scripts'), { recursive: true })
+  for (const file of ['package.json', 'LICENSE.txt', 'scripts/launch-codex.ps1']) {
+    await fs.copyFile(path.join(repository, file), path.join(source, file))
+  }
+  await fs.writeFile(path.join(source, 'scripts', 'codex-assistant.mjs'),
+    'export const adaptNativeGateSource=source=>source; export const adaptNativeHostSource=source=>source;\n')
+  await fs.writeFile(path.join(source, 'scripts', 'yisama.mjs'), 'export const fixture=true;\n')
+  await assert.rejects(exec(process.execPath, [
+    path.join(repository, 'scripts', 'build-release.mjs'),
+    '--source-root', source, '--out', path.join(root, 'payload'),
+  ]), /The packaged UI interception must apply the fork repair/)
 })

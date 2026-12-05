@@ -8,6 +8,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { verifyForkPayload } from './verify-fork-runtime.mjs'
 
 const repository = fileURLToPath(new URL('..', import.meta.url))
 const installer = process.env.YISAMA_TEST_INSTALLER
@@ -129,6 +130,24 @@ test('Windows installer initializes the Codex wizard and installs the bundled la
   assert.equal(releasePackage.version, sourcePackage.version)
   assert.deepEqual(releasePackage.dependencies, { playwright: '1.64.1' })
   const manifest = JSON.parse(await fs.readFile(path.join(extracted, 'release-manifest.json'), 'utf8'))
+  await verifyForkPayload(path.join(extracted, 'scripts', 'codex-assistant.mjs'))
+  await t.test('upgrading an existing installation retains the packaged fork repair', async () => {
+    const entry = path.join(extracted, 'scripts', 'codex-assistant.mjs')
+    const expected = await digest(entry)
+    const sentinel = path.join(extracted, 'user-fork-fixture.json')
+    await fs.writeFile(sentinel, '{"preserved":true}\n', 'utf8')
+    await fs.writeFile(entry, 'export const legacyRuntime = true;\n', 'utf8')
+    await exec(installer, ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/YISAMATEST=1',
+      '/YISAMAUI=1', `/DIR=${extracted}`], { timeout: 120000 })
+    assert.equal(await digest(entry), expected)
+    assert.equal(await fs.readFile(sentinel, 'utf8'), '{"preserved":true}\n')
+    // A fresh process must load the updated entry, not the first extraction's ESM cache.
+    const result = await exec(path.join(extracted, 'runtime', 'node.exe'), [
+      path.join(repository, 'scripts', 'verify-fork-runtime.mjs'), entry,
+    ], { cwd: extracted })
+    assert.match(result.stdout, /Packaged fork behavior verified/)
+    assert.equal(result.stderr, '')
+  })
   assert.equal(manifest.version, releasePackage.version)
   assert.equal(manifest.sourceIncluded, false)
   assert.equal(manifest.sourceMapsIncluded, false)

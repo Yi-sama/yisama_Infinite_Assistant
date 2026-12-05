@@ -16,8 +16,38 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  verify-runtime:
+    if: github.ref == 'refs/heads/release/v0.1.0'
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Check Out Release
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Use Node for Packaged Runtime Verification
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+
+      - name: Verify Fork Behavior in the Committed Installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = (Get-Content -LiteralPath package.json -Raw | ConvertFrom-Json).version
+          $directory = Join-Path $env:RUNNER_TEMP 'assistant-fork-verification'
+          $installer = Join-Path $PWD "release/Yisama-Setup-$version.exe"
+          $process = Start-Process -FilePath $installer -WindowStyle Hidden -Wait -PassThru -ArgumentList @(
+            '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/YISAMATEST=1', '/YISAMAUI=1',
+            "/DIR=`"$directory`"")
+          if ($process.ExitCode -ne 0) { throw "Test extraction failed: $($process.ExitCode)" }
+          node scripts/verify-fork-runtime.mjs (Join-Path $directory 'scripts/codex-assistant.mjs')
+          if ($LASTEXITCODE -ne 0) { throw 'The committed installer dropped the fork repair.' }
+
   publish:
     if: github.ref == 'refs/heads/release/v0.1.0'
+    needs: verify-runtime
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

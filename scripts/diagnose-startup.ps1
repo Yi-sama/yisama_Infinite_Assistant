@@ -8,6 +8,9 @@ $ErrorActionPreference = 'Stop'
 # A caller may pass PowerShell 7 module paths to Windows PowerShell 5.1.
 $env:PSModulePath = "$PSHOME\Modules;$env:PSModulePath"
 
+# The shortcut may select a custom install location; launcher state stays per-user.
+$dataRoot = $InstallRoot
+
 function Write-Check {
     param([string]$Name, [object]$Value)
     Write-Host ('{0}: {1}' -f $Name, $Value)
@@ -122,7 +125,7 @@ try {
     }
     Write-Check 'Bundled node processes' "$helperCount (unreadable node paths: $unknownNodes)"
 
-    $endpointPath = Join-Path $InstallRoot 'codex-endpoint.json'
+    $endpointPath = Join-Path $dataRoot 'codex-endpoint.json'
     if (Test-Path -LiteralPath $endpointPath -PathType Leaf) {
         try {
             $endpoint = Get-Content -LiteralPath $endpointPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -147,12 +150,17 @@ try {
     }
     else { Write-Check 'Endpoint file' 'MISSING' }
 
-    if (Test-Path -LiteralPath $InstallRoot -PathType Container) {
-        $logs = @(Get-ChildItem -LiteralPath $InstallRoot -File -Filter '*.log' |
-            Where-Object { $_.Name -match '^(launcher\.stderr|assistant-\d+\.(stdout|stderr)|codex-launch-[\w-]+\.stderr)\.log$' } |
-            Sort-Object LastWriteTime -Descending)
+    if (Test-Path -LiteralPath $dataRoot -PathType Container) {
+        $startupRoot = Join-Path $dataRoot 'diagnostics\startup'
+        Write-Check 'Startup log folder' $startupRoot
+        $logs = @(foreach ($folder in @($startupRoot, (Join-Path $startupRoot 'legacy'), $dataRoot)) {
+            if (Test-Path -LiteralPath $folder -PathType Container) {
+                Get-ChildItem -LiteralPath $folder -File -Filter '*.log' |
+                    Where-Object { $_.Name -match '^(launcher\.stderr|assistant-\d+\.(stdout|stderr)|codex-launch-[0-9a-f]{32}\.stderr|restart-\d+)\.log$' }
+            }
+        })
         Write-Check 'Startup logs found' $logs.Count
-        foreach ($log in @($logs | Select-Object -First 4)) {
+        foreach ($log in @($logs | Sort-Object LastWriteTime -Descending | Select-Object -First 4)) {
             Write-Check 'Log' ('{0} ({1} bytes)' -f $log.Name, $log.Length)
         }
     }

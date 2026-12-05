@@ -136,6 +136,158 @@ test('serialized panel reads local package version independently of the update s
   assert.equal(await page.locator('[data-testid="assistant-version"]').isVisible(), true)
 })
 
+async function threadScrollFixture(t) {
+  const app = await fixture(t)
+  if (!app) return null
+  const { page, next, respond } = app
+  await respond(await next('status'), { ok: true, data: signedIn() })
+  await page.evaluate(() => {
+    const nav = document.createElement('nav')
+    nav.id = 'thread-test-nav'
+    nav.innerHTML = '<button aria-current="page" aria-label="Settings">Settings</button>' + [1, 2, 3].map((id) =>
+      `<button data-app-action-sidebar-thread-id="thread-${id}" data-app-action-sidebar-thread-host-id="local"` +
+      ` aria-label="Same title" ${id === 1 ? 'aria-current="page"' : ''}>Same title</button>`).join('')
+    document.body.append(nav)
+    window.__threadTestMakeScroller = (count) => {
+      const scroller = document.createElement('section')
+      scroller.className = 'thread-scroll-container'
+      scroller.setAttribute('aria-label', '对话')
+      scroller.tabIndex = 0
+      scroller.style.cssText = 'height:200px;overflow-y:scroll;overflow-anchor:none;border:0'
+      const content = document.createElement('div')
+      content.style.height = `${count * 36}px`
+      scroller.append(content)
+      return scroller
+    }
+    const scroller = window.__threadTestMakeScroller(20)
+    document.body.append(scroller)
+    scroller.scrollTop = 80
+    window.__threadTestSwitch = (id) => {
+      for (const node of nav.querySelectorAll('[data-app-action-sidebar-thread-id]')) {
+        if (node.getAttribute('data-app-action-sidebar-thread-id') === `thread-${id}`) node.setAttribute('aria-current', 'page')
+        else node.removeAttribute('aria-current')
+      }
+    }
+  })
+  const source = makeAssistantScript().replaceAll("window.location.href !== 'app://-/index.html'", 'false')
+  await page.evaluate(source)
+  const atBottom = () => page.waitForFunction(() => {
+    const node = document.querySelector('.thread-scroll-container')
+    return node && Math.abs(node.scrollHeight - node.clientHeight - node.scrollTop) <= 1
+  })
+  return { ...app, source, atBottom }
+}
+
+test('conversation switching restores the bottom after async layout and respects upward reading', async (t) => {
+  const app = await threadScrollFixture(t)
+  if (!app) return
+  const { page, atBottom } = app
+  await page.waitForTimeout(80)
+  assert.equal(await page.locator('.thread-scroll-container').evaluate((node) => node.scrollTop), 80,
+    'injecting into an existing conversation must preserve the current reading position')
+  await page.evaluate(() => {
+    window.__threadTestSwitch(2)
+    const node = document.querySelector('.thread-scroll-container')
+    node.scrollTop = 0
+  })
+  await atBottom()
+  await page.evaluate(() => {
+    document.querySelector('.thread-scroll-container').firstElementChild.style.height = '1200px'
+  })
+  await atBottom()
+
+  await page.locator('.thread-scroll-container').hover()
+  await page.mouse.wheel(0, -240)
+  await page.waitForFunction(() => document.querySelector('.thread-scroll-container').scrollTop < 900)
+  const readingTop = await page.locator('.thread-scroll-container').evaluate((node) => node.scrollTop)
+  await page.evaluate(() => {
+    document.querySelector('.thread-scroll-container').firstElementChild.style.height = '1500px'
+  })
+  await page.waitForTimeout(100)
+  assert.equal(await page.locator('.thread-scroll-container').evaluate((node) => node.scrollTop), readingTop,
+    'a real upward wheel gesture must stop later layout compensation')
+
+  await page.evaluate(() => {
+    window.__threadTestSwitch(3)
+    const node = document.querySelector('.thread-scroll-container')
+    node.scrollTop = 0
+    node.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: -120 }))
+  })
+  await page.waitForTimeout(100)
+  assert.equal(await page.locator('.thread-scroll-container').evaluate((node) => node.scrollTop), 0,
+    'upward input in the same event turn as a switch must also cancel it')
+
+  await page.evaluate(() => {
+    window.__threadTestSwitch(1)
+    const node = document.querySelector('.thread-scroll-container')
+    node.dispatchEvent(new KeyboardEvent('keydown', { bubbles: true, key: 'x' }))
+    node.dispatchEvent(new WheelEvent('wheel', { bubbles: true, deltaY: 120 }))
+  })
+  await atBottom()
+  await page.locator('.thread-scroll-container').focus()
+  await page.keyboard.press('Home')
+  await page.waitForFunction(() => document.querySelector('.thread-scroll-container').scrollTop === 0)
+  await page.evaluate(() => { document.querySelector('.thread-scroll-container').firstElementChild.style.height = '1800px' })
+  await page.waitForTimeout(100)
+  assert.equal(await page.locator('.thread-scroll-container').evaluate((node) => node.scrollTop), 0,
+    'keyboard history navigation must also stop compensation')
+})
+
+test('conversation scroll compensation handles container replacement, expiry, reinjection and removal', async (t) => {
+  const app = await threadScrollFixture(t)
+  if (!app) return
+  const { page, source, atBottom, commands } = app
+  await page.evaluate(() => { window.__firstScrollRuntime = window.__yisamaThreadScrollFix })
+  const before = commands.length
+  await page.evaluate(source)
+  assert.equal(await page.evaluate(() => window.__firstScrollRuntime === window.__yisamaThreadScrollFix), true)
+  assert.equal(commands.length, before, 'reinjection must reuse the existing panel and scroll runtime')
+
+  await page.evaluate(() => {
+    window.__threadTestSwitch(2)
+    document.querySelector('.thread-scroll-container').remove()
+    setTimeout(() => document.body.append(window.__threadTestMakeScroller(32)), 60)
+  })
+  await atBottom()
+  await page.evaluate(() => {
+    window.__threadTestSwitch(3)
+    document.querySelector('.thread-scroll-container').replaceWith(window.__threadTestMakeScroller(24))
+  })
+  await atBottom()
+  await page.waitForTimeout(3100)
+  await page.evaluate(() => {
+    const node = document.querySelector('.thread-scroll-container')
+    node.scrollTop = 0
+    node.firstElementChild.style.height = '1400px'
+    node.firstElementChild.append(document.createElement('span'))
+    document.querySelector('[data-app-action-sidebar-thread-id="thread-3"]').setAttribute('aria-label', 'Renamed')
+  })
+  await page.waitForTimeout(120)
+  assert.equal(await page.locator('.thread-scroll-container').evaluate((node) => node.scrollTop), 0,
+    'ordinary messages and a title change must not restart an expired switch window')
+
+  await page.evaluate(() => {
+    window.__threadTestSwitch(1)
+    document.querySelector('.thread-scroll-container').firstElementChild.style.height = '1600px'
+  })
+  await page.waitForFunction(() => window.__yisamaThreadScrollFix.active)
+  await page.evaluate(REMOVE_ASSISTANT_SCRIPT.replaceAll("window.location.href !== 'app://-/index.html'", 'false'))
+  assert.deepEqual(await page.evaluate(() => ({ runtime: typeof window.__yisamaThreadScrollFix,
+    firstActive: window.__firstScrollRuntime.active, panel: Boolean(document.querySelector('#yisama-infinite-assistant-ui')) })),
+  { runtime: 'undefined', firstActive: false, panel: false })
+  await page.evaluate(() => {
+    window.__threadTestSwitch(2)
+    const node = document.querySelector('.thread-scroll-container')
+    node.scrollTop = 0
+    node.firstElementChild.style.height = '1800px'
+  })
+  await page.waitForTimeout(120)
+  assert.equal(await page.locator('.thread-scroll-container').evaluate((node) => node.scrollTop), 0)
+  await page.evaluate(source)
+  assert.equal(await page.evaluate(() => window.__yisamaThreadScrollFix.active), true,
+    'a new panel installation must attach the scroll runtime as well')
+})
+
 test('daily update notice stays small and opens confirmation without installing', async (t) => {
   const app = await fixture(t, { width: 390, height: 844 }, { testDailyUpdate: true })
   if (!app) return

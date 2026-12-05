@@ -1,7 +1,105 @@
 import { readFileSync } from 'node:fs'
 
 // Kept self-contained because this function is serialized into Codex through CDP.
-export function installAssistantUI(options = {}) {
+export function installThreadScrollFix() {
+  const key = '__yisamaThreadScrollFix'
+  if (window[key]?.active) return window[key]
+  const threadAttribute = 'data-app-action-sidebar-thread-id'
+  const readSession = () => {
+    const node = document.querySelector(`[${threadAttribute}][aria-current="page"]`)
+    return node ? `${node.getAttribute('data-app-action-sidebar-thread-host-id') || ''}:${node.getAttribute(threadAttribute)}` : null
+  }
+  let session = readSession()
+  let container = document.querySelector('.thread-scroll-container')
+  let expires = 0
+  let frame = 0
+  let timeout = 0
+  let touchY = null
+  const stop = () => {
+    expires = 0
+    window.clearTimeout(timeout)
+    window.cancelAnimationFrame(frame)
+    frame = 0
+    resize.disconnect()
+  }
+  const queue = () => {
+    if (!expires || frame) return
+    frame = window.requestAnimationFrame(() => {
+      frame = 0
+      if (performance.now() >= expires) { stop(); return }
+      if (!container?.isConnected) return
+      const bottom = Math.max(0, container.scrollHeight - container.clientHeight)
+      if (Math.abs(container.scrollTop - bottom) > 1) container.scrollTop = bottom
+    })
+  }
+  const resize = new ResizeObserver(queue)
+  const refresh = () => {
+    const nextSession = readSession()
+    // A temporarily missing sidebar selection is not a new conversation.
+    if (nextSession !== null && nextSession !== session) {
+      session = nextSession
+      stop()
+      expires = performance.now() + 3000
+      timeout = window.setTimeout(stop, 3000)
+    }
+    container = document.querySelector('.thread-scroll-container')
+    if (expires && container) {
+      resize.observe(container)
+      for (const child of container.children) resize.observe(child)
+      queue()
+    }
+  }
+  const observer = new MutationObserver(refresh)
+  observer.observe(document.body, { subtree: true, childList: true, attributes: true,
+    attributeFilter: ['aria-current', threadAttribute, 'data-app-action-sidebar-thread-host-id'] })
+  const inConversation = (event) => {
+    container = document.querySelector('.thread-scroll-container')
+    return container && event.target instanceof Node && container.contains(event.target)
+  }
+  const interrupt = () => {
+    // Capture a switch in this same event turn before cancelling its queued scroll.
+    refresh()
+    stop()
+  }
+  const onWheel = (event) => { if (inConversation(event) && event.deltaY < 0) interrupt() }
+  const onKeyDown = (event) => {
+    if (!inConversation(event) || event.target.closest('input,textarea,[contenteditable="true"]')) return
+    if (['ArrowUp', 'PageUp', 'Home'].includes(event.key) || (event.key === ' ' && event.shiftKey)) interrupt()
+  }
+  const onPointerDown = (event) => {
+    if (!inConversation(event)) return
+    const rect = container.getBoundingClientRect()
+    const width = container.offsetWidth - container.clientWidth
+    if (event.button === 1 || (width > 0 && event.clientX >= rect.right - width)) interrupt()
+  }
+  const onTouchStart = (event) => { touchY = inConversation(event) ? event.touches[0]?.clientY ?? null : null }
+  const onTouchMove = (event) => {
+    const nextY = event.touches[0]?.clientY ?? null
+    if (inConversation(event) && touchY !== null && nextY !== null && nextY > touchY) interrupt()
+    touchY = nextY
+  }
+  const listeners = { wheel: onWheel, keydown: onKeyDown, pointerdown: onPointerDown,
+    touchstart: onTouchStart, touchmove: onTouchMove }
+  for (const [type, listener] of Object.entries(listeners)) {
+    document.addEventListener(type, listener, { capture: true, passive: true })
+  }
+  const runtime = {
+    active: true,
+    dispose() {
+      if (!runtime.active) return
+      runtime.active = false
+      stop()
+      observer.disconnect()
+      for (const [type, listener] of Object.entries(listeners)) document.removeEventListener(type, listener, true)
+      if (window[key] === runtime) delete window[key]
+    },
+  }
+  window[key] = runtime
+  return runtime
+}
+
+// Kept self-contained because this function is serialized into Codex through CDP.
+export function installAssistantUI(options = {}, installScroll) {
   const ROOT_ID = 'yisama-infinite-assistant-ui'
   const topFrame = (() => {
     try { return window.top === window } catch { return false }
@@ -11,9 +109,11 @@ export function installAssistantUI(options = {}) {
   const existing = window.__yisamaInfiniteAssistant
   if (existing?.receive && document.getElementById(ROOT_ID)) {
     existing.consumeNativeReloadRequest?.()
+    installScroll?.()
     return existing
   }
   existing?.dispose?.()
+  installScroll?.()
 
   const cleanups = []
   const pending = new Map()
@@ -2219,6 +2319,7 @@ export function installAssistantUI(options = {}) {
     },
     dispose() {
       if (disposed) return
+      window.__yisamaThreadScrollFix?.dispose?.()
       if (state.oauthLoginId) {
         safe(() => window.yisamaAssistantCommand?.(JSON.stringify({
           id: ++sequence, action: 'oauthCancel', loginId: state.oauthLoginId,
@@ -2261,16 +2362,17 @@ export function installAssistantUI(options = {}) {
 export function makeAssistantScript() {
   const { version } = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
   return `(() => {
+    const installThreadScrollFix = ${installThreadScrollFix.toString()};
     const install = ${installAssistantUI.toString()};
     const options = ${JSON.stringify({ version })};
     let topFrame = false;
     try { topFrame = window.top === window; } catch {}
     if (!topFrame || window.location.href !== 'app://-/index.html') return null;
     if (!document.body) {
-      document.addEventListener('DOMContentLoaded', () => install(options), { once: true });
+      document.addEventListener('DOMContentLoaded', () => install(options, installThreadScrollFix), { once: true });
       return null;
     }
-    return install(options);
+    return install(options, installThreadScrollFix);
   })()`
 }
 
@@ -2278,5 +2380,6 @@ export const REMOVE_ASSISTANT_SCRIPT = `(() => {
   let topFrame = false;
   try { topFrame = window.top === window; } catch {}
   if (!topFrame || window.location.href !== 'app://-/index.html') return;
+  window.__yisamaThreadScrollFix?.dispose?.();
   window.__yisamaInfiniteAssistant?.dispose?.();
 })()`

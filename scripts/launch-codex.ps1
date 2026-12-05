@@ -21,7 +21,10 @@ $bootstrap = Join-Path $appRoot 'runtime\codex-bootstrap.exe'
 $script:codexDesktop = $null
 $dataRoot = Join-Path $env:LOCALAPPDATA 'yisama-infinite-assistant'
 $endpointFile = Join-Path $dataRoot 'codex-endpoint.json'
+$startupLogRoot = Join-Path $dataRoot 'diagnostics\startup'
+$launcherLog = Join-Path $startupLogRoot 'launcher.stderr.log'
 $startupTimeoutSeconds = 60
+$assistantStartupTimeoutSeconds = 30
 $codexExitTimeoutSeconds = 20
 
 function Show-LauncherError {
@@ -37,29 +40,56 @@ function Confirm-LauncherAction {
 }
 
 function Get-LauncherErrorText {
-    param([string]$Reason)
+    param([string]$Reason, [switch]$LogUnavailable)
     $hint = switch -Wildcard ($Reason) {
         'The installed Codex desktop executable was not found.' { '没有找到已安装的 Codex 桌面版，请先安装 Codex。' }
         'Codex exited before*' { 'Codex 启动后马上退出了。' }
         'Codex did not report*' { 'Codex 启动超时。' }
+        'The yisama assistant exited during startup*' { 'Codex 启动后，无限助手在建立连接前退出。' }
+        'The yisama assistant did not become ready*' { 'Codex 启动后，无限助手未能连接到窗口。' }
         default { $Reason }
     }
-    return "无法启动 yisama：$hint$([Environment]::NewLine)$([Environment]::NewLine)详细记录：$(Join-Path $dataRoot 'launcher.stderr.log')"
+    $logHint = if ($LogUnavailable) { '未能写入诊断日志。' } else { "详细记录：$launcherLog" }
+    return "无法启动 yisama：$hint$([Environment]::NewLine)$([Environment]::NewLine)$logHint"
 }
 
 function Write-LauncherFailure {
     param([string]$Message)
-    New-Item -ItemType Directory -Force -Path $dataRoot | Out-Null
-    [IO.File]::AppendAllText((Join-Path $dataRoot 'launcher.stderr.log'), "$(Get-Date -Format o) $Message$([Environment]::NewLine)", [Text.UTF8Encoding]::new($false))
+    [IO.Directory]::CreateDirectory($startupLogRoot) | Out-Null
+    [IO.File]::AppendAllText($launcherLog, "$(Get-Date -Format o) $Message$([Environment]::NewLine)", [Text.UTF8Encoding]::new($false))
+}
+
+function Move-LegacyStartupLogs {
+    try {
+        $legacyLogs = @(Get-ChildItem -LiteralPath $dataRoot -File -Filter '*.log' | Where-Object {
+            -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
+            $_.Name -match '^(launcher\.stderr|assistant-\d+\.(stdout|stderr)|codex-launch-[0-9a-f]{32}\.stderr|restart-\d+)\.log$'
+        })
+        if (-not $legacyLogs.Count) { return }
+        $archive = Join-Path $startupLogRoot 'legacy'
+        [IO.Directory]::CreateDirectory($archive) | Out-Null
+    }
+    catch {
+        Write-Warning "Could not archive earlier startup logs: $($_.Exception.Message)"
+        return
+    }
+    foreach ($log in $legacyLogs) {
+        $destination = Join-Path $archive $log.Name
+        if (Test-Path -LiteralPath $destination) { continue }
+        try {
+            # File.Move does not overwrite an existing file, even if one appears after the check.
+            [IO.File]::Move($log.FullName, $destination)
+        }
+        catch { Write-Warning "Could not archive startup log $($log.Name): $($_.Exception.Message)" }
+    }
 }
 
 function Invoke-ImagegenInstall {
     param([switch]$Repair)
     try {
-        New-Item -ItemType Directory -Force -Path $dataRoot | Out-Null
         $arguments = @($yisamaScript, 'image', 'install')
         if ($Repair) { $arguments += '--repair' }
-        & $runtime @arguments 2>> (Join-Path $dataRoot 'launcher.stderr.log') | Out-Null
+        & $runtime @arguments 2>> $launcherLog | Out-Null
         if ($LASTEXITCODE -ne 0) { throw "Imagegen install exited with code $LASTEXITCODE." }
         $script:imagegenDegraded = $false
     }
@@ -68,7 +98,7 @@ function Invoke-ImagegenInstall {
         $message = "生图配置未完成：$($_.Exception.Message) 可手动修复：`"$runtime`" `"$yisamaScript`" image install --repair"
         try { Write-LauncherFailure $message }
         catch { [Console]::Error.WriteLine($message) }
-        Write-Warning '生图配置未完成，本次以无生图模式启动；详见 launcher.stderr.log'
+        Write-Warning "生图配置未完成，本次以无生图模式启动；详见 $launcherLog"
     }
 }
 
@@ -76,8 +106,8 @@ function Write-RestartProgress {
     param([string]$Message)
     if (-not $Restart) { return }
     try {
-        New-Item -ItemType Directory -Force -Path $dataRoot | Out-Null
-        $log = Join-Path $dataRoot "restart-$PID.log"
+        [IO.Directory]::CreateDirectory($startupLogRoot) | Out-Null
+        $log = Join-Path $startupLogRoot "restart-$PID.log"
         [IO.File]::AppendAllText($log, "$(Get-Date -Format o) $Message$([Environment]::NewLine)", [Text.UTF8Encoding]::new($false))
     }
     catch { [Console]::Error.WriteLine("Restart logging failed: $($_.Exception.Message)") }
@@ -401,6 +431,7 @@ try {
     catch [Threading.AbandonedMutexException] { $ownsLaunch = $true }
     if (-not $ownsLaunch) { exit 0 }
 
+    [IO.Directory]::CreateDirectory($startupLogRoot) | Out-Null
     $script:codexDesktop = Read-SelectedCodex
     $executable = Find-CodexExecutable
     $startupWarning = $null
@@ -435,6 +466,7 @@ try {
     }
 
     Write-RestartProgress 'Old desktop stopped; preparing the replacement.'
+    Move-LegacyStartupLogs
 
     # Normal launches update before Codex starts; a repair/account restart does not download again.
     if (-not $UpdateInstaller -and -not $Restart) {
@@ -485,6 +517,7 @@ try {
         $wallpaper = $null
     }
     $endpoint = $null
+    $launchRoute = 'direct'
     Write-RestartProgress "Starting Codex source=$($script:codexDesktop.source)."
     if ($wallpaper) {
         try {
@@ -498,6 +531,7 @@ try {
             } while ([DateTime]::UtcNow -lt $deadline)
             if (-not $codexProcess) { throw 'The existing Codex Wallpaper Skin launcher did not start Codex.' }
             $endpoint = Wait-DebugPort -Process $codexProcess[0] -Port ([int]$wallpaper.Port)
+            $launchRoute = 'wallpaper'
         }
         catch {
             # Do not start a second instance if the skin opened Codex without a usable endpoint.
@@ -506,8 +540,7 @@ try {
         }
     }
     if (-not $endpoint) {
-        New-Item -ItemType Directory -Force -Path $dataRoot | Out-Null
-        $debugLog = Join-Path $dataRoot ("codex-launch-$([Guid]::NewGuid().ToString('N')).stderr.log")
+        $debugLog = Join-Path $startupLogRoot ("codex-launch-$([Guid]::NewGuid().ToString('N')).stderr.log")
         try {
             $codex = Start-CodexDesktopExecutable -Executable $executable -LogPath $debugLog
             $endpoint = Wait-OwnEndpoint -Process $codex -LogPath $debugLog
@@ -521,6 +554,7 @@ try {
             $codex = Start-CodexStoreApp -Arguments @('--remote-debugging-address=127.0.0.1', "--remote-debugging-port=$port")
             if (-not $codex) { throw }
             $endpoint = Wait-DebugPort -Process $codex -Port $port
+            $launchRoute = 'store-activation'
         }
     }
 
@@ -529,16 +563,21 @@ try {
     # Repair never launches another Codex core or changes its version marker.
     Invoke-ImagegenInstall -Repair
     Write-RestartProgress "Desktop started pid=$($endpoint.processId) port=$($endpoint.port)."
-    $readyLog = Join-Path $dataRoot ("assistant-$($endpoint.processId).stdout.log")
-    $errorLog = Join-Path $dataRoot ("assistant-$($endpoint.processId).stderr.log")
+    $readyLog = Join-Path $startupLogRoot ("assistant-$($endpoint.processId).stdout.log")
+    $errorLog = Join-Path $startupLogRoot ("assistant-$($endpoint.processId).stderr.log")
     $assistant = Start-Process -FilePath $runtime -ArgumentList @((Quote-StartArgument $assistantScript), '--endpoint-file', (Quote-StartArgument $endpointFile), '--process-id', $endpoint.processId) -WorkingDirectory $appRoot -WindowStyle Hidden -RedirectStandardOutput $readyLog -RedirectStandardError $errorLog -PassThru
-    $deadline = [DateTime]::UtcNow.AddSeconds(30)
+    $deadline = [DateTime]::UtcNow.AddSeconds($assistantStartupTimeoutSeconds)
+    $launchContext = "route=$launchRoute; Codex PID=$($endpoint.processId); loopback port=$($endpoint.port)"
     do {
         $assistant.Refresh()
-        if ($assistant.HasExited) { throw "The yisama assistant exited during startup. See $errorLog." }
+        if ($assistant.HasExited) {
+            throw "The yisama assistant exited during startup (exit code $($assistant.ExitCode); $launchContext). See $errorLog."
+        }
         if ((Test-Path -LiteralPath $readyLog) -and
             (Select-String -LiteralPath $readyLog -Pattern '"ready":true' -Quiet)) { break }
-        if ([DateTime]::UtcNow -ge $deadline) { throw "The yisama assistant did not become ready. See $errorLog." }
+        if ([DateTime]::UtcNow -ge $deadline) {
+            throw "The yisama assistant did not become ready after $assistantStartupTimeoutSeconds seconds ($launchContext). See $errorLog."
+        }
         Start-Sleep -Milliseconds 250
     } while ($true)
     Write-RestartProgress "Assistant ready pid=$($assistant.Id)."
@@ -546,12 +585,18 @@ try {
     if ($startupWarning) { Show-LauncherError $startupWarning }
 }
 catch {
+    $reason = $_.Exception.Message
     if (-not $ValidateOnly) {
-        Write-RestartProgress "Failed: $($_.Exception.Message)"
-        Write-LauncherFailure $_.Exception.Message
-        Show-LauncherError (Get-LauncherErrorText $_.Exception.Message)
+        Write-RestartProgress "Failed: $reason"
+        $logUnavailable = $false
+        try { Write-LauncherFailure $reason }
+        catch {
+            $logUnavailable = $true
+            [Console]::Error.WriteLine("Launcher logging failed: $($_.Exception.Message)")
+        }
+        Show-LauncherError (Get-LauncherErrorText $reason -LogUnavailable:$logUnavailable)
     }
-    Write-Error $_.Exception.Message
+    Write-Error $reason
     exit 1
 }
 finally {

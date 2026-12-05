@@ -156,3 +156,11 @@ yisama 无限助手的 Codex 面板里有一个分组列表，标题是"Models �
 - `controller/group.go` 的 `GetUserGroups`：输出 `display_name`，在这里加 `display_order`。
 - `web/src/features/system-settings/extra/group-display-names.tsx`：第一版的 JSON 编辑框，换成表格。
 - 助手读取这些字段的位置：`yisama_Infinite_Assistant/scripts/yisama.mjs` 的 `fetchGroupInfo` 和 `desktopGroupInfo`。
+
+### Fork Repair Release Gate (2026-11-20)
+
+- The published `1.2.8` commit `3a64233328e6361d98030fbe28339270f2efb0cd` still contained the truthy RPC fallback marker and omitted UI placement. Earlier local-only fixes were not part of the release source; replacing scripts during an update therefore restored the defect.
+- The release source now includes the UI placement adapter and strict version-2 host publication fallback. `build-release.mjs` executes the minified runtime against placement and RPC-host fixtures. Missing repairs fail the build; the verifier also checks the shipped module's manifest hash.
+- The publishing workflow requires a Windows verification job before uploading. It extracts the committed installer in `/YISAMATEST=1` mode and tests that exact runtime, rather than trusting source tests or feature flags. The Windows installer regression additionally overwrites a legacy test entry, reinstalls, and validates in a fresh Node process.
+- Local checks: 117 assistant/update/runtime tests passed with one optional asset test skipped; four build/runtime-gate tests, five actual Codex-boundary/local-app-server tests and seven isolated installer checks passed. The exact pre-repair installed bundle fails the new gate. The account backend and launcher match the installed `1.2.8` hashes; no live install, restart, paid request, push or publication was performed.
+- This is an unpublished source change. The local `1.2.8-fork-candidate` installer is test-only: do not replace the immutable public `1.2.8`. Publish a new version containing both the repair and gate; GitHub-hosted execution remains pending until then.
