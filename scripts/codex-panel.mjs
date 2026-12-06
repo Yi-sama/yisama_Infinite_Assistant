@@ -1377,7 +1377,7 @@ export function installAssistantUI(options = {}, installScroll) {
     loginTab.disabled = busy
     registerTab.disabled = busy || !(state.registrationEnabled || state.smsRegistrationEnabled)
     usernameField.caption.textContent = registering ? (registeringBySms ? '中国大陆手机号（+86）' : '用户名')
-      : state.phoneLoginEnabled ? '手机号、用户名或邮箱' : '用户名或邮箱'
+      : state.phoneLoginEnabled ? '手机号/邮箱' : '用户名或邮箱'
     usernameField.input.maxLength = registeringBySms ? 11 : registering ? 20 : 200
     usernameField.input.inputMode = registeringBySms ? 'numeric' : ''
     passwordField.input.maxLength = registering ? 20 : 1024
