@@ -500,6 +500,15 @@ export function installAssistantUI(options = {}, installScroll) {
     ${R} .yisama-auth-form input:disabled{opacity:.5}
     ${R} .yisama-verification-row{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px}
     ${R} .yisama-verification-row .y-button{min-height:40px;padding:0 13px;font-size:12px}
+    ${R} .y-reset-row{display:flex;align-items:center;min-width:0;border:1px solid var(--y-line2);border-radius:12px;background:rgba(7,7,11,.6)}
+    ${R} .y-reset-row:focus-within{border-color:var(--y-vio);box-shadow:0 0 0 3px rgba(128,96,224,.25)}
+    ${R} .yisama-auth-form .y-reset-row input{flex:1;height:38px;border:0;border-radius:0;background:transparent;box-shadow:none}
+    ${R} .y-reset-row input::-ms-reveal{display:none}
+    ${R} .y-reset-prefix{flex:none;margin-inline-start:12px;padding-inline-end:10px;border-inline-end:1px solid var(--y-line2);color:var(--y-fg2);font-size:12px}
+    ${R} .y-reset-row .y-reset-send{flex:0 0 92px;min-height:28px;margin-inline-end:4px;padding:0 4px;border:0;border-inline-start:1px solid var(--y-line2);border-radius:0;background:transparent;color:var(--y-fg2);font-size:11px;white-space:nowrap}
+    ${R} .y-reset-toggle{display:grid;place-items:center;flex:0 0 36px;height:36px;color:var(--y-fg2);border-radius:8px}
+    ${R} .y-reset-toggle:hover:not(:disabled){color:var(--y-fg)}
+    ${R} .y-reset-toggle svg{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
     ${R} .yisama-auth-form .y-button--wide{margin-top:4px}
     ${R} .yisama-auth-form .y-notice{margin:0}
     ${R} .y-oauth{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
@@ -775,17 +784,57 @@ export function installAssistantUI(options = {}, installScroll) {
   twoFactorForm.append(el('h2', {}, '二次验证'), twoFactorField.field, twoFactorButton, backToLogin)
   const passwordResetForm = el('form', { className: 'yisama-auth-form', hidden: '', 'data-testid': 'password-reset-form' })
   const passwordResetEmail = inputField('reset-email', '注册邮箱', { type: 'email', autocomplete: 'email', maxlength: 254, required: '' })
+  const resetPhonePrefix = el('span', { className: 'y-reset-prefix', hidden: '', 'aria-hidden': 'true' }, '+86')
+  const resetIdentifierRow = el('div', { className: 'y-reset-row', 'data-testid': 'reset-identifier-row' })
+  resetIdentifierRow.append(resetPhonePrefix, passwordResetEmail.input)
+  passwordResetEmail.field.append(resetIdentifierRow)
   const passwordResetCode = inputField('reset-code', '邮箱验证码', {
     type: 'text', inputmode: 'numeric', pattern: '[0-9]{6}', autocomplete: 'one-time-code', maxlength: 6, required: '',
   })
-  const passwordResetCodeRow = el('div', { className: 'yisama-verification-row' })
+  const passwordResetCodeRow = el('div', { className: 'y-reset-row', 'data-testid': 'reset-code-row' })
   const sendPasswordResetButton = el('button', {
-    type: 'button', className: 'y-button y-button--quiet', 'data-testid': 'send-password-reset-verification',
+    type: 'button', className: 'y-button y-button--quiet y-reset-send', 'data-testid': 'send-password-reset-verification',
   }, '发送验证码')
   passwordResetCodeRow.append(passwordResetCode.input, sendPasswordResetButton)
   passwordResetCode.field.append(passwordResetCodeRow)
   const passwordResetPassword = inputField('reset-password', '新密码', { type: 'password', autocomplete: 'new-password', minlength: 8, maxlength: 20, required: '' })
   const passwordResetConfirm = inputField('reset-confirm-password', '确认新密码', { type: 'password', autocomplete: 'new-password', minlength: 8, maxlength: 20, required: '' })
+  const resetPasswordToggles = [passwordResetPassword, passwordResetConfirm].map(({ field, input }, index) => {
+    const row = el('div', { className: 'y-reset-row' })
+    const button = el('button', { type: 'button', className: 'y-reset-toggle', 'aria-controls': input.id })
+    const subject = index === 0 ? '新密码' : '确认新密码'
+    const setVisible = (visible) => {
+      input.type = visible ? 'text' : 'password'
+      const label = `${visible ? '隐藏' : '显示'}${subject}`
+      button.setAttribute('aria-label', label)
+      button.title = label
+      /*! Lucide Eye and EyeOff, Copyright (c) 2026 Lucide Icons and Contributors.
+       * Permission to use, copy, modify, and/or distribute this software for any
+       * purpose with or without fee is hereby granted, provided that the above
+       * copyright notice and this permission notice appear in all copies.
+       * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+       * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+       * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+       * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+       * WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+       * ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+       * OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE. */
+      button.replaceChildren(svg('0 0 24 24', visible ? [
+        { d: 'M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0' },
+        { tag: 'circle', cx: 12, cy: 12, r: 3 },
+      ] : [
+        { d: 'M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49' },
+        { d: 'M14.084 14.158a3 3 0 0 1-4.242-4.242' },
+        { d: 'M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143' },
+        { d: 'm2 2 20 20' },
+      ]))
+    }
+    setVisible(false)
+    addListener(button, 'click', () => setVisible(input.type === 'password'))
+    row.append(input, button)
+    field.append(row)
+    return { button, setVisible }
+  })
   const passwordResetSubmit = el('button', {
     type: 'submit', className: 'y-button y-button--accent y-button--wide', 'data-testid': 'reset-password',
   }, '重置密码')
@@ -1313,7 +1362,8 @@ export function installAssistantUI(options = {}, installScroll) {
     passwordResetEmail.input.autocomplete = state.smsPasswordResetEnabled ? 'tel-national' : 'email'
     passwordResetEmail.input.maxLength = state.smsPasswordResetEnabled ? 11 : 254
     passwordResetEmail.input.pattern = state.smsPasswordResetEnabled ? '1[3-9][0-9]{9}' : '.*'
-    passwordResetCode.caption.textContent = state.smsPasswordResetEnabled ? '短信验证码' : '邮箱验证码'
+    resetPhonePrefix.hidden = !state.smsPasswordResetEnabled
+    passwordResetCode.caption.textContent = state.smsPasswordResetEnabled ? '6 位短信验证码' : '邮箱验证码'
     oauthButtons.hidden = secondStep || resetting || !(state.googleLoginEnabled || state.githubLoginEnabled)
     googleLoginButton.hidden = !state.googleLoginEnabled
     githubLoginButton.hidden = !state.githubLoginEnabled
@@ -1361,6 +1411,7 @@ export function installAssistantUI(options = {}, installScroll) {
     for (const field of [passwordResetEmail, passwordResetCode, passwordResetPassword, passwordResetConfirm]) {
       field.input.disabled = busy
     }
+    for (const { button } of resetPasswordToggles) button.disabled = busy
     const resetRetryAfter = Math.max(0, Math.ceil((state.passwordResetRetryAt - Date.now()) / 1000))
     sendPasswordResetButton.disabled = busy || resetRetryAfter > 0
     sendPasswordResetButton.textContent = hasActivePending('sendPasswordResetVerification')
@@ -1411,6 +1462,7 @@ export function installAssistantUI(options = {}, installScroll) {
     passwordResetCode.input.value = ''
     passwordResetPassword.input.value = ''
     passwordResetConfirm.input.value = ''
+    for (const { setVisible } of resetPasswordToggles) setVisible(false)
   }
   const clearOAuth = () => {
     window.clearTimeout(oauthPollTimer)
