@@ -465,6 +465,34 @@ test('login takeover and restore only permit interruptions when their own confir
   await page.screenshot({ path: path.join(output, 'assistant-restart-desktop.png') })
 })
 
+test('phone password recovery stays in the panel and returns to login', async (t) => {
+  const app = await fixture(t, { width: 390, height: 844 })
+  if (!app) return
+  const { page, next, respond } = app
+  await respond(await next('status'), { ok: true, data: loggedOut })
+  await respond(await next('authOptions'), { ok: true, data: authOptions({
+    registrationEnabled: false, phoneLoginEnabled: true, smsPasswordResetEnabled: true,
+  }) })
+  await page.getByTestId('auth-username').fill('+8613000000000')
+  await page.getByTestId('forgot-password').click()
+  assert.equal(await page.getByLabel('注册手机号').inputValue(), '13000000000')
+  await page.getByTestId('send-password-reset-verification').click()
+  const send = await next('sendPasswordResetVerification')
+  assert.equal(send.phone, '13000000000')
+  assert.equal(send.email, undefined)
+  await respond(send, { ok: true, data: { passwordResetVerificationSent: true } })
+  await page.getByLabel('短信验证码').fill('123456')
+  await page.getByTestId('auth-reset-password').fill('new-password')
+  await page.getByTestId('auth-reset-confirm-password').fill('new-password')
+  await page.getByTestId('reset-password').click()
+  const reset = await next('resetPassword')
+  assert.equal(reset.phone, '13000000000')
+  await respond(reset, { ok: true, data: { passwordReset: true } })
+  assert.equal(await page.getByTestId('password-reset-form').isHidden(), true)
+  assert.equal(await page.getByTestId('auth-username').inputValue(), '13000000000')
+  assert.equal(page.context().pages().length, 1)
+})
+
 test('password recovery completes in the panel without opening a browser or saving secrets', async (t) => {
   const app = await fixture(t)
   if (!app) return
@@ -1705,6 +1733,59 @@ test('OAuth login waits outside Codex, clears unsent secrets and prepares models
   assert.doesNotMatch(JSON.stringify(await page.evaluate(() => window.__yisamaInfiniteAssistant.snapshot())),
     /unsent-password|11111111/)
   assert.equal(await page.evaluate(() => Object.keys(localStorage).some((key) => /oauth|password/i.test(key))), false)
+})
+
+test('SMS-only sites hide unsupported signup and allow phone login in the panel', async (t) => {
+  const app = await fixture(t, { width: 390, height: 844 })
+  if (!app) return
+  const { page, next, respond } = app
+  await respond(await next('status'), { ok: true, data: loggedOut })
+  await respond(await next('authOptions'), { ok: true, data: authOptions({
+    registrationEnabled: false, phoneLoginEnabled: true, githubLoginEnabled: true,
+  }) })
+  assert.equal(await page.getByTestId('register-tab').isHidden(), true)
+  assert.equal(await page.getByTestId('login').isEnabled(), true)
+  assert.equal(await page.getByTestId('github-login').isVisible(), true)
+  assert.equal(await page.getByTestId('logged-out').locator('iframe, a[href*="sign-up"], a[href*="register"]').count(), 0)
+  await page.getByLabel('手机号、用户名或邮箱', { exact: true }).fill('13000000000')
+  await page.getByTestId('auth-password').fill('mock-password')
+  await page.getByTestId('login').click()
+  assert.equal((await next('login')).username, '13000000000')
+  assert.equal(page.url(), 'http://assistant.test/')
+  assert.equal(page.context().pages().length, 1)
+})
+
+test('native phone registration sends and verifies SMS in the panel without navigation', async (t) => {
+  const app = await fixture(t, { width: 390, height: 844 })
+  if (!app) return
+  const { page, next, respond } = app
+  await respond(await next('status'), { ok: true, data: loggedOut })
+  await respond(await next('authOptions'), { ok: true, data: authOptions({
+    registrationEnabled: false, smsRegistrationEnabled: true, phoneLoginEnabled: true,
+  }) })
+  await page.getByTestId('register-tab').click()
+  assert.equal(await page.getByTestId('auth-email').isHidden(), true)
+  await page.getByLabel('中国大陆手机号（+86）').fill('13000000000')
+  assert.equal(await page.getByTestId('send-verification').isDisabled(), true)
+  await page.getByTestId('sms-agreement').check()
+  await page.getByTestId('send-verification').click()
+  const send = await next('sendRegistrationSms')
+  assert.equal(send.phone, '13000000000')
+  assert.equal(send.password, undefined)
+  await respond(send, { ok: true, data: { smsSent: true } })
+  await page.getByLabel('短信验证码').fill('123456')
+  await page.getByTestId('auth-password').fill('mock-password')
+  await page.getByTestId('auth-confirm-password').fill('mock-password')
+  await page.getByTestId('login').click()
+  const registration = await next('registerPhone')
+  assert.equal(registration.phone, '13000000000')
+  assert.equal(registration.verificationCode, '123456')
+  await respond(registration, { ok: true, data: { registered: true } })
+  assert.equal(await page.getByLabel('手机号、用户名或邮箱', { exact: true }).inputValue(), '13000000000')
+  assert.equal(await page.getByTestId('auth-password').inputValue(), '')
+  assert.equal(await page.locator('iframe').count(), 0)
+  assert.equal(page.url(), 'http://assistant.test/')
+  assert.equal(page.context().pages().length, 1)
 })
 
 test('OAuth cancellation and provider failures release the form without displaying private diagnostics', async (t) => {

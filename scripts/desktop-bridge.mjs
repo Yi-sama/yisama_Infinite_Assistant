@@ -9,6 +9,8 @@ import {
   desktopOAuthStatus,
   desktopOAuthCancel,
   desktopRegister,
+  desktopSmsRegistration,
+  desktopSmsPasswordReset,
   desktopSendVerification,
   desktopSendPasswordResetVerification,
   desktopResetPassword,
@@ -30,6 +32,7 @@ import {
 
 const MAX_LINE_LENGTH = 16 * 1024
 const ACTIONS = new Set(['status', 'balance', 'login', 'authOptions', 'register', 'sendVerification',
+  'sendRegistrationSms', 'registerPhone',
   'oauthStart', 'oauthStatus', 'oauthCancel',
   'sendPasswordResetVerification', 'resetPassword',
   'select', 'reconfigure', 'rechargeInfo', 'rechargeAmount', 'rechargePay', 'recharge', 'redeem',
@@ -44,17 +47,19 @@ export function validateRequest(value) {
     !ACTIONS.has(value.action)) {
     throw new Error('invalid bridge request')
   }
-  const limits = { group: 200, model: 200, username: 200, password: 1024, email: 254,
+  const limits = { group: 200, model: 200, username: 200, password: 1024, email: 254, phone: 11,
     verificationCode: 100, loginId: 100, twoFactorCode: 100, paymentMethod: 40, redeemCode: 200, provider: 10 }
-  const allowed = value.action === 'login' ? ['username', 'password', 'loginId', 'twoFactorCode']
+  const smsFields = { sendRegistrationSms: ['phone'], registerPhone: ['phone', 'password', 'verificationCode'] }
+  const allowed = smsFields[value.action] || (value.action === 'login' ? ['username', 'password', 'loginId', 'twoFactorCode']
     : value.action === 'oauthStart' ? ['provider']
       : ['oauthStatus', 'oauthCancel'].includes(value.action) ? ['loginId']
     : value.action === 'register' ? ['username', 'password', 'email', 'verificationCode']
-      : ['sendVerification', 'sendPasswordResetVerification'].includes(value.action) ? ['email']
-        : value.action === 'resetPassword' ? ['email', 'verificationCode', 'password']
+      : value.action === 'sendVerification' ? ['email']
+        : value.action === 'sendPasswordResetVerification' ? ['email', 'phone']
+        : value.action === 'resetPassword' ? ['email', 'phone', 'verificationCode', 'password']
           : value.action === 'select' ? ['group', 'model']
         : value.action === 'redeem' ? ['redeemCode']
-        : ['rechargeAmount', 'rechargePay'].includes(value.action) ? ['paymentMethod'] : []
+        : ['rechargeAmount', 'rechargePay'].includes(value.action) ? ['paymentMethod'] : [])
   const request = { id: value.id, action: value.action }
   if (value.action === 'codexRepair') {
     if (value.confirmed !== true) throw new Error('invalid bridge request')
@@ -109,12 +114,20 @@ export function validateRequest(value) {
     request.username.length > 20 || request.password.length < 8 || request.password.length > 20)) {
     throw new Error('invalid bridge request')
   }
-  if (['sendVerification', 'sendPasswordResetVerification'].includes(value.action) && !request.email) {
+  if (smsFields[value.action] && !/^1[3-9]\d{9}$/.test(request.phone || '')) throw new Error('invalid bridge request')
+  if (value.action === 'registerPhone' &&
+    (!/^\d{6}$/.test(request.verificationCode || '') || !request.password?.trim() ||
+      [...request.password].length < 8 || [...request.password].length > 20)) throw new Error('invalid bridge request')
+  if (value.action === 'sendVerification' && !request.email) {
+    throw new Error('invalid bridge request')
+  }
+  if (['sendPasswordResetVerification', 'resetPassword'].includes(value.action) &&
+    (Boolean(request.phone) === Boolean(request.email) || (request.phone && !/^1[3-9]\d{9}$/.test(request.phone)))) {
     throw new Error('invalid bridge request')
   }
   if (value.action === 'resetPassword' &&
-    (!request.email || !request.verificationCode || !request.password ||
-      !/^[0-9]{6}$/.test(request.verificationCode) || request.password.length < 8 || request.password.length > 20)) {
+    (!request.verificationCode || !request.password?.trim() ||
+      !/^[0-9]{6}$/.test(request.verificationCode) || [...request.password].length < 8 || [...request.password].length > 20)) {
     throw new Error('invalid bridge request')
   }
   if (value.action === 'redeem' && !request.redeemCode) throw new Error('invalid bridge request')
@@ -136,7 +149,9 @@ export async function handleRequest(request) {
   if (action === 'oauthCancel') return desktopOAuthCancel(details)
   if (action === 'login') return desktopLogin(details)
   if (action === 'register') return desktopRegister(details)
+  if (action === 'sendRegistrationSms' || action === 'registerPhone') return desktopSmsRegistration(details)
   if (action === 'sendVerification') return desktopSendVerification(details)
+  if (details.phone && ['sendPasswordResetVerification', 'resetPassword'].includes(action)) return desktopSmsPasswordReset(details)
   if (action === 'sendPasswordResetVerification') return desktopSendPasswordResetVerification(details)
   if (action === 'resetPassword') return desktopResetPassword(details)
   if (action === 'select') return desktopSelect({ group, model })

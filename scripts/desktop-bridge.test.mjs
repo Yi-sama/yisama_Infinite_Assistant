@@ -1175,6 +1175,7 @@ test('local password login never opens the portal and saves only the resulting r
   const options = await bridge.request({ id: 2, action: 'authOptions' })
   assert.deepEqual(options.data, { auth: {
     passwordLoginEnabled: true, registrationEnabled: true, emailVerificationEnabled: false,
+    phoneLoginEnabled: false, smsRegistrationEnabled: false, smsPasswordResetEnabled: false,
     googleLoginEnabled: false, githubLoginEnabled: false,
   } })
   const wrong = await bridge.request({ id: 3, action: 'login', username: 'demo', password: 'secret-wrong-password' })

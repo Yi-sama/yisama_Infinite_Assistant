@@ -146,6 +146,10 @@ export function installAssistantUI(options = {}, installScroll) {
     statusKnown: false,
     authMode: 'login',
     registrationEnabled: false,
+    phoneLoginEnabled: false,
+    smsPasswordResetEnabled: false,
+    smsRegistrationEnabled: false,
+    smsSent: false,
     passwordLoginEnabled: false,
     emailVerificationEnabled: false,
     googleLoginEnabled: false,
@@ -741,8 +745,9 @@ export function installAssistantUI(options = {}, installScroll) {
     const field = el('div', { className: 'yisama-field' })
     const id = `yisama-auth-${name}`
     const input = el('input', { id, name, 'data-testid': `auth-${name}`, ...attributes })
-    field.append(el('label', { for: id }, label), input)
-    return { field, input }
+    const caption = el('label', { for: id }, label)
+    field.append(caption, input)
+    return { field, input, caption }
   }
   const usernameField = inputField('username', '用户名或邮箱', { type: 'text', autocomplete: 'username', maxlength: 200, required: '' })
   const passwordField = inputField('password', '密码', { type: 'password', autocomplete: 'current-password', maxlength: 1024, required: '' })
@@ -755,11 +760,14 @@ export function installAssistantUI(options = {}, installScroll) {
   const verificationField = inputField('verification-code', '邮箱验证码', { type: 'text', autocomplete: 'one-time-code', inputmode: 'numeric', maxlength: 6 })
   const verificationRow = el('div', { className: 'yisama-verification-row' })
   const sendVerificationButton = el('button', { type: 'button', className: 'y-button y-button--quiet', 'data-testid': 'send-verification' }, '发送验证码')
+  const smsAgreement = el('input', { type: 'checkbox', 'data-testid': 'sms-agreement' })
+  const smsAgreementLabel = el('label', { hidden: '' }, '同意使用手机号创建账号')
+  smsAgreementLabel.prepend(smsAgreement)
   verificationRow.append(verificationField.input, sendVerificationButton)
   verificationField.field.append(verificationRow)
   const loginButton = el('button', { type: 'submit', className: 'y-button y-button--accent y-button--wide', 'data-testid': 'login' }, '登录')
   authForm.append(usernameField.field, passwordField.field, forgotPasswordButton,
-    confirmField.field, emailField.field, verificationField.field, loginButton)
+    confirmField.field, emailField.field, verificationField.field, smsAgreementLabel, loginButton)
   const twoFactorForm = el('form', { className: 'yisama-auth-form', hidden: '', 'data-testid': 'two-factor-form' })
   const twoFactorField = inputField('two-factor', '二次验证码或备用码', { type: 'text', autocomplete: 'one-time-code', maxlength: 100, required: '' })
   const twoFactorButton = el('button', { type: 'submit', className: 'y-button y-button--accent y-button--wide', 'data-testid': 'verify-login' }, '验证并登录')
@@ -1291,14 +1299,21 @@ export function installAssistantUI(options = {}, installScroll) {
     }
     refreshButton.disabled = hasActivePending('status') || state.restarting
     const registering = state.authMode === 'register'
+    const registeringBySms = registering && state.smsRegistrationEnabled
     const resetting = state.authMode === 'reset'
     const secondStep = Boolean(state.loginId)
     authIntro.hidden = secondStep || resetting
-    authTabs.hidden = secondStep || resetting
+    authTabs.hidden = secondStep || resetting || !(state.registrationEnabled || state.smsRegistrationEnabled)
     authTabs.dataset.mode = registering ? 'register' : 'login'
     authForm.hidden = secondStep || resetting
     twoFactorForm.hidden = !secondStep
     passwordResetForm.hidden = !resetting
+    passwordResetEmail.caption.textContent = state.smsPasswordResetEnabled ? '注册手机号' : '注册邮箱'
+    passwordResetEmail.input.type = state.smsPasswordResetEnabled ? 'tel' : 'email'
+    passwordResetEmail.input.autocomplete = state.smsPasswordResetEnabled ? 'tel-national' : 'email'
+    passwordResetEmail.input.maxLength = state.smsPasswordResetEnabled ? 11 : 254
+    passwordResetEmail.input.pattern = state.smsPasswordResetEnabled ? '1[3-9][0-9]{9}' : '.*'
+    passwordResetCode.caption.textContent = state.smsPasswordResetEnabled ? '短信验证码' : '邮箱验证码'
     oauthButtons.hidden = secondStep || resetting || !(state.googleLoginEnabled || state.githubLoginEnabled)
     googleLoginButton.hidden = !state.googleLoginEnabled
     githubLoginButton.hidden = !state.githubLoginEnabled
@@ -1310,8 +1325,11 @@ export function installAssistantUI(options = {}, installScroll) {
     loginTab.setAttribute('aria-selected', String(!registering))
     registerTab.setAttribute('aria-selected', String(registering))
     loginTab.disabled = busy
-    registerTab.disabled = busy || !state.registrationEnabled
-    usernameField.input.maxLength = registering ? 20 : 200
+    registerTab.disabled = busy || !(state.registrationEnabled || state.smsRegistrationEnabled)
+    usernameField.caption.textContent = registering ? (registeringBySms ? '中国大陆手机号（+86）' : '用户名')
+      : state.phoneLoginEnabled ? '手机号、用户名或邮箱' : '用户名或邮箱'
+    usernameField.input.maxLength = registeringBySms ? 11 : registering ? 20 : 200
+    usernameField.input.inputMode = registeringBySms ? 'numeric' : ''
     passwordField.input.maxLength = registering ? 20 : 1024
     passwordField.input.minLength = registering ? 8 : 1
     passwordField.input.autocomplete = registering ? 'new-password' : 'current-password'
@@ -1322,19 +1340,24 @@ export function installAssistantUI(options = {}, installScroll) {
     const verifyEmail = registering && state.emailVerificationEnabled
     emailField.field.hidden = !verifyEmail
     emailField.input.required = verifyEmail
-    verificationField.field.hidden = !verifyEmail
-    verificationField.input.required = verifyEmail
+    verificationField.field.hidden = !verifyEmail && !registeringBySms
+    verificationField.caption.textContent = registeringBySms ? '短信验证码' : '邮箱验证码'
+    verificationField.input.required = verifyEmail || registeringBySms
+    smsAgreementLabel.hidden = !registeringBySms
+    smsAgreement.disabled = busy
     for (const field of [usernameField, passwordField, confirmField, emailField, verificationField, twoFactorField]) {
       field.input.disabled = busy
     }
-    loginButton.disabled = busy || !state.authReady || !(registering ? state.registrationEnabled : state.passwordLoginEnabled)
-    loginButton.textContent = hasActivePending('login') ? '正在登录…' : hasActivePending('register') ? '正在注册…' : registering ? '注册' : '登录'
+    const canRegister = state.registrationEnabled || (registeringBySms && state.smsSent && smsAgreement.checked)
+    loginButton.disabled = busy || !state.authReady || !(registering ? canRegister : state.passwordLoginEnabled)
+    loginButton.textContent = hasActivePending('login') ? '正在登录…' : (hasActivePending('register') || hasActivePending('registerPhone')) ? '正在注册…' : registering ? '注册' : '登录'
     twoFactorButton.disabled = busy
     twoFactorButton.textContent = hasActivePending('login') ? '正在验证…' : '验证并登录'
     backToLogin.disabled = busy
     const retryAfter = Math.max(0, Math.ceil((state.verificationRetryAt - Date.now()) / 1000))
-    sendVerificationButton.disabled = busy || retryAfter > 0
-    sendVerificationButton.textContent = hasActivePending('sendVerification') ? '正在发送…' : retryAfter ? `${retryAfter}s 后重发` : '发送验证码'
+    sendVerificationButton.disabled = busy || retryAfter > 0 || (registeringBySms &&
+      (!/^1[3-9]\d{9}$/.test(usernameField.input.value) || !smsAgreement.checked))
+    sendVerificationButton.textContent = (hasActivePending('sendVerification') || hasActivePending('sendRegistrationSms')) ? '正在发送…' : retryAfter ? `${retryAfter}s 后重发` : '发送验证码'
     for (const field of [passwordResetEmail, passwordResetCode, passwordResetPassword, passwordResetConfirm]) {
       field.input.disabled = busy
     }
@@ -1422,6 +1445,20 @@ export function installAssistantUI(options = {}, installScroll) {
         : entry.twoFactor ? '二次验证码错误，请重新输入。' : '账号或密码错误，或账号已被停用。'
     } else if (entry.action === 'register') {
       state.error = '注册未完成，请检查账号、密码和邮箱验证码。'
+    } else if (['sendRegistrationSms', 'registerPhone'].includes(entry.action)) {
+      if (code === 'AUTH_SMS_UNAVAILABLE') {
+        state.smsRegistrationEnabled = false
+        state.authMode = 'login'
+        state.smsSent = false
+        smsAgreement.checked = false
+        clearAuthSecrets()
+        state.error = '站点暂不支持在面板内注册。'
+      } else if (code === 'AUTH_SMS_EXPIRED') {
+        state.smsSent = false
+        state.error = '请重新发送短信验证码。'
+      } else {
+        state.error = entry.action === 'registerPhone' ? '注册未完成，请检查短信验证码和密码。' : '短信发送失败，请稍后再试。'
+      }
     } else if (entry.action === 'authOptions') {
       state.error = '无法连接助手登录服务，请稍后刷新。'
     } else if (['oauthStart', 'oauthStatus', 'oauthCancel'].includes(entry.action)) {
@@ -1529,7 +1566,10 @@ export function installAssistantUI(options = {}, installScroll) {
           : ['sendVerification', 'sendPasswordResetVerification'].includes(action) ? ['email']
           : action === 'redeem' ? ['redeemCode']
             : ['rechargeAmount', 'rechargePay'].includes(action) ? ['paymentMethod'] : []
-    for (const name of authFields) {
+    const fields = action === 'sendRegistrationSms' ? ['phone']
+      : action === 'registerPhone' ? ['phone', 'password', 'verificationCode']
+        : ['sendPasswordResetVerification', 'resetPassword'].includes(action) ? [...authFields, 'phone'] : authFields
+    for (const name of fields) {
       if (typeof details[name] === 'string' && details[name]) command[name] = details[name]
     }
     if (['rechargeAmount', 'rechargePay'].includes(action)) {
@@ -1664,6 +1704,8 @@ export function installAssistantUI(options = {}, installScroll) {
     state.open = open
     if (!open) {
       clearAuthSecrets()
+      state.smsSent = false
+      smsAgreement.checked = false
       state.view = 'main'
       state.redeemCode = ''
     }
@@ -1879,6 +1921,8 @@ export function installAssistantUI(options = {}, installScroll) {
     state.error = ''
     state.message = ''
     clearAuthSecrets()
+    state.smsSent = false
+    smsAgreement.checked = false
     render()
     const focusField = mode === 'reset' ? passwordResetEmail : usernameField
     focusField.input.focus()
@@ -1899,20 +1943,31 @@ export function installAssistantUI(options = {}, installScroll) {
     request('oauthCancel', { loginId: state.oauthLoginId })
   })
   addListener(registerTab, 'click', () => {
-    if (state.registrationEnabled) setAuthMode('register')
+    if (state.registrationEnabled || state.smsRegistrationEnabled) setAuthMode('register')
   })
+  addListener(usernameField.input, 'input', () => {
+    if (state.authMode !== 'register' || !state.smsRegistrationEnabled) return
+    state.smsSent = false
+    verificationField.input.value = ''
+    render()
+  })
+  addListener(smsAgreement, 'change', render)
   addListener(backToLogin, 'click', () => setAuthMode('login'))
   addListener(passwordResetBack, 'click', () => setAuthMode('login'))
   addListener(forgotPasswordButton, 'click', () => {
     if (hasForegroundPending()) return
-    if (usernameField.input.value.includes('@')) passwordResetEmail.input.value = usernameField.input.value.trim()
+    const identifier = usernameField.input.value.trim()
+    passwordResetEmail.input.value = state.smsPasswordResetEnabled
+      ? (/^(?:\+86)?1[3-9]\d{9}$/.test(identifier) ? identifier.replace(/^\+86/, '') : '')
+      : (identifier.includes('@') ? identifier : '')
     setAuthMode('reset')
   })
   addListener(authForm, 'submit', (event) => {
     event.preventDefault()
     if (hasForegroundPending() || !state.authReady || !authForm.reportValidity()) return
     const registering = state.authMode === 'register'
-    if (!(registering ? state.registrationEnabled : state.passwordLoginEnabled)) return
+    const registeringBySms = registering && state.smsRegistrationEnabled
+    if (!(registering ? (state.registrationEnabled || registeringBySms) : state.passwordLoginEnabled)) return
     if (registering && passwordField.input.value !== confirmField.input.value) {
       state.error = '两次输入的密码不一致。'
       render()
@@ -1920,6 +1975,18 @@ export function installAssistantUI(options = {}, installScroll) {
       return
     }
     const details = { username: usernameField.input.value.trim(), password: passwordField.input.value }
+    if (registeringBySms) {
+      const verificationCode = verificationField.input.value.trim()
+      if (!state.smsSent || !smsAgreement.checked || !/^1[3-9]\d{9}$/.test(details.username) ||
+        !/^\d{6}$/.test(verificationCode)) {
+        state.error = '请检查手机号和六位短信验证码。'
+        render()
+        return
+      }
+      clearAuthSecrets()
+      request('registerPhone', { phone: details.username, password: details.password, verificationCode })
+      return
+    }
     if (registering && state.emailVerificationEnabled) {
       details.email = emailField.input.value.trim()
       details.verificationCode = verificationField.input.value.trim()
@@ -1935,13 +2002,21 @@ export function installAssistantUI(options = {}, installScroll) {
     request('login', details)
   })
   addListener(sendVerificationButton, 'click', () => {
-    if (hasForegroundPending() || Date.now() < state.verificationRetryAt || !emailField.input.reportValidity()) return
+    if (hasForegroundPending() || Date.now() < state.verificationRetryAt) return
+    if (state.authMode === 'register' && state.smsRegistrationEnabled) {
+      const phone = usernameField.input.value
+      if (!smsAgreement.checked || !/^1[3-9]\d{9}$/.test(phone)) return
+      request('sendRegistrationSms', { phone })
+      return
+    }
+    if (!emailField.input.reportValidity()) return
     request('sendVerification', { email: emailField.input.value.trim() })
   })
   addListener(sendPasswordResetButton, 'click', () => {
     if (hasForegroundPending() || Date.now() < state.passwordResetRetryAt ||
       !passwordResetEmail.input.reportValidity()) return
-    request('sendPasswordResetVerification', { email: passwordResetEmail.input.value.trim() })
+    const field = state.smsPasswordResetEnabled ? 'phone' : 'email'
+    request('sendPasswordResetVerification', { [field]: passwordResetEmail.input.value.trim() })
   })
   addListener(passwordResetForm, 'submit', (event) => {
     event.preventDefault()
@@ -1953,7 +2028,7 @@ export function installAssistantUI(options = {}, installScroll) {
       return
     }
     const details = {
-      email: passwordResetEmail.input.value.trim(),
+      [state.smsPasswordResetEnabled ? 'phone' : 'email']: passwordResetEmail.input.value.trim(),
       verificationCode: passwordResetCode.input.value.trim(),
       password: passwordResetPassword.input.value,
     }
@@ -2227,6 +2302,10 @@ export function installAssistantUI(options = {}, installScroll) {
           state.authReady = true
           state.passwordLoginEnabled = data.auth?.passwordLoginEnabled === true
           state.registrationEnabled = data.auth?.registrationEnabled === true
+          state.phoneLoginEnabled = data.auth?.phoneLoginEnabled === true
+          state.smsPasswordResetEnabled = data.auth?.smsPasswordResetEnabled === true
+          state.smsRegistrationEnabled = data.auth?.smsRegistrationEnabled === true
+          if (!(state.registrationEnabled || state.smsRegistrationEnabled) && state.authMode === 'register') setAuthMode('login')
           state.emailVerificationEnabled = data.auth?.emailVerificationEnabled === true
           state.googleLoginEnabled = data.auth?.googleLoginEnabled === true
           state.githubLoginEnabled = data.auth?.githubLoginEnabled === true
@@ -2246,16 +2325,22 @@ export function installAssistantUI(options = {}, installScroll) {
           state.message = '请完成账号的二次验证。'
           clearAuthSecrets()
           window.setTimeout(() => twoFactorField.input.focus(), 0)
-        } else if (entry.action === 'register' && data.registered === true) {
+        } else if (['register', 'registerPhone'].includes(entry.action) && data.registered === true) {
           state.authMode = 'login'
+          state.smsSent = false
+          smsAgreement.checked = false
           clearAuthSecrets()
           state.message = '注册成功，请使用新账号登录。'
+        } else if (entry.action === 'sendRegistrationSms' && data.smsSent === true) {
+          state.smsSent = true
+          state.verificationRetryAt = Date.now() + 60 * 1000
+          state.message = '验证码已发送，请查看短信。'
         } else if (entry.action === 'sendVerification' && data.verificationSent === true) {
           state.verificationRetryAt = Date.now() + 60 * 1000
           state.message = '验证码已发送，请查看邮箱。'
         } else if (entry.action === 'sendPasswordResetVerification' && data.passwordResetVerificationSent === true) {
           state.passwordResetRetryAt = Date.now() + 60 * 1000
-          state.message = '如果邮箱已注册，验证码将发送到邮箱。'
+          state.message = state.smsPasswordResetEnabled ? '验证码已发送，请查看短信。' : '如果邮箱已注册，验证码将发送到邮箱。'
         } else if (entry.action === 'resetPassword' && data.passwordReset === true) {
           state.authMode = 'login'
           usernameField.input.value = passwordResetEmail.input.value.trim()

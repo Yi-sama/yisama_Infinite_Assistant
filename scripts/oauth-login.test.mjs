@@ -7,7 +7,7 @@ import path from 'node:path'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import test from 'node:test'
 import { chromium } from 'playwright'
-import { validateRequest } from './desktop-bridge.mjs'
+import { handleRequest, validateRequest } from './desktop-bridge.mjs'
 import {
   desktopAuthOptions, desktopOAuthOptions, desktopOAuthAuthorization,
   desktopOAuthStart, desktopOAuthStatus, desktopOAuthCancel,
@@ -28,6 +28,7 @@ const bundle = { success: true, data: {
 } }
 
 async function fixture(t, { passwordOptionsStatus = 200, statusData = status,
+  passwordOptions = { password_login_enabled: true, register_enabled: true, email_verification_enabled: false },
   accountData = { id: 7, username: 'demo', display_name: 'OAuth Demo' } } = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'yisama-oauth-'))
   const previous = Object.fromEntries(['PLUGIN_DATA', 'CODEX_HOME', 'YISAMA_PORTAL_URL']
@@ -47,10 +48,10 @@ async function fixture(t, { passwordOptionsStatus = 200, statusData = status,
         res.end('{"success":false}')
         return
       }
-      data = {
-        password_login_enabled: true, register_enabled: true, email_verification_enabled: false,
-      }
+      data = passwordOptions
     }
+    else if (req.url === '/api/user/sms/send' && req.method === 'POST') data = { challenge: 'private-sms-challenge' }
+    else if (req.url === '/api/user/sms/verify' && req.method === 'POST') data = bundle.data
     else if (req.url === '/api/oauth/state' && req.method === 'POST') data = { flow_token: serverState }
     else if (req.url === '/api/user/self' && req.headers.authorization === `Bearer ${token}`) {
       data = accountData
@@ -137,14 +138,74 @@ test('login options discover website OAuth providers while preserving password l
   await fixture(t)
   assert.deepEqual(await desktopAuthOptions(), { auth: {
     passwordLoginEnabled: true, registrationEnabled: true, emailVerificationEnabled: false,
+    phoneLoginEnabled: false, smsRegistrationEnabled: false, smsPasswordResetEnabled: false,
     googleLoginEnabled: true, githubLoginEnabled: true,
   } })
+})
+
+test('website SMS-only registration overrides stale desktop email registration options', async (t) => {
+  const site = { ...status, register_enabled: true, password_register_enabled: false, sms_auth_enabled: true }
+  await fixture(t, {
+    statusData: site,
+    passwordOptions: { password_login_enabled: true, register_enabled: true, email_verification_enabled: true },
+  })
+  assert.deepEqual(await desktopAuthOptions(), { auth: {
+    passwordLoginEnabled: true, registrationEnabled: false, emailVerificationEnabled: false,
+    phoneLoginEnabled: true, smsRegistrationEnabled: false, smsPasswordResetEnabled: false,
+    googleLoginEnabled: true, githubLoginEnabled: true,
+  } })
+  site.register_enabled = false
+  assert.equal((await desktopAuthOptions()).auth.phoneLoginEnabled, true)
+})
+
+test('native SMS registration keeps the challenge in the bridge and honors a newly required human check', async (t) => {
+  const site = { ...status, register_enabled: true, password_register_enabled: false, sms_auth_enabled: true,
+    turnstile_check: false, user_agreement_enabled: false, privacy_policy_enabled: false }
+  const { calls, sessionFile } = await fixture(t, { statusData: site })
+  const phone = '13000000000'
+  const send = { id: 1, action: 'sendRegistrationSms', phone }
+  const verify = { id: 2, action: 'registerPhone', phone, verificationCode: '123456', password: 'mock-password' }
+  assert.equal((await desktopAuthOptions()).auth.smsRegistrationEnabled, true)
+  assert.deepEqual(await handleRequest(send), { smsSent: true })
+  site.turnstile_check = true
+  assert.equal((await desktopAuthOptions()).auth.smsRegistrationEnabled, false)
+  await assert.rejects(handleRequest(send), { publicCode: 'AUTH_SMS_UNAVAILABLE' })
+  await assert.rejects(handleRequest(verify), { publicCode: 'AUTH_SMS_UNAVAILABLE' })
+  assert.equal(calls.filter((call) => call.url.startsWith('/api/user/sms/')).length, 1)
+  site.turnstile_check = false
+  await assert.rejects(handleRequest({ ...verify, phone: '13100000000' }), { publicCode: 'AUTH_SMS_EXPIRED' })
+  assert.deepEqual(await handleRequest(verify), { registered: true })
+  await assert.rejects(handleRequest(verify), { publicCode: 'AUTH_SMS_EXPIRED' })
+  assert.deepEqual(calls.filter((call) => call.url.startsWith('/api/user/sms/')).map((call) => call.body), [
+    { mode: 'register', phone },
+    { mode: 'register', phone, challenge: 'private-sms-challenge', code: '123456', password: 'mock-password' },
+  ])
+  await assert.rejects(fs.access(sessionFile), { code: 'ENOENT' })
+})
+
+test('desktop uses a separate SMS challenge to reset a password and does not sign in', async (t) => {
+  const site = { ...status, sms_auth_enabled: true, sms_password_reset_enabled: true, register_enabled: false, turnstile_check: false }
+  const { calls, sessionFile } = await fixture(t, { statusData: site })
+  const phone = '13000000000'
+  const send = { id: 1, action: 'sendPasswordResetVerification', phone }
+  const verify = { id: 2, action: 'resetPassword', phone, verificationCode: '123456', password: 'new-password' }
+  assert.equal((await desktopAuthOptions()).auth.smsPasswordResetEnabled, true)
+  await assert.rejects(handleRequest(verify), { publicCode: 'AUTH_SMS_EXPIRED' })
+  assert.deepEqual(await handleRequest(send), { passwordResetVerificationSent: true })
+  await assert.rejects(handleRequest({ ...verify, phone: '13100000000' }), { publicCode: 'AUTH_SMS_EXPIRED' })
+  assert.deepEqual(await handleRequest(verify), { passwordReset: true })
+  assert.deepEqual(calls.filter((call) => call.url.startsWith('/api/user/sms/')).map((call) => call.body), [
+    { mode: 'reset', phone },
+    { mode: 'reset', phone, challenge: 'private-sms-challenge', code: '123456', password: 'new-password' },
+  ])
+  await assert.rejects(fs.access(sessionFile), { code: 'ENOENT' })
 })
 
 test('available OAuth providers remain usable when the independent password options service fails', async (t) => {
   await fixture(t, { passwordOptionsStatus: 503 })
   assert.deepEqual(await desktopAuthOptions(), { auth: {
     passwordLoginEnabled: false, registrationEnabled: false, emailVerificationEnabled: false,
+    phoneLoginEnabled: false, smsRegistrationEnabled: false, smsPasswordResetEnabled: false,
     googleLoginEnabled: true, githubLoginEnabled: true,
   } })
   const start = await desktopOAuthStart({ provider: 'google' }, { openPortal: async (_, { signal }) => (

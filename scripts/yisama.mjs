@@ -189,20 +189,95 @@ export async function desktopAuthOptions() {
       assistantAuthRequest(context, 'options', { method: 'GET' }),
       requestApi('/status', { timeoutMs: 8000 }),
     ])
-    const providers = desktopOAuthOptions(status.status === 'fulfilled' ? status.value.data : null)
+    const site = status.status === 'fulfilled' ? status.value.data : null
+    const providers = desktopOAuthOptions(site)
     if (options.status === 'rejected' && !providers.googleLoginEnabled && !providers.githubLoginEnabled) {
       throw options.reason
     }
     const data = options.status === 'fulfilled' ? options.value.data : null
+    const passwordLoginEnabled = data?.password_login_enabled === true
+    const registrationEnabled = data?.register_enabled === true && Boolean(site) &&
+      site.register_enabled !== false && site.password_register_enabled !== false &&
+      site.sms_auth_enabled !== true
     return { auth: {
-      passwordLoginEnabled: data?.password_login_enabled === true,
-      registrationEnabled: data?.register_enabled === true,
-      emailVerificationEnabled: data?.email_verification_enabled === true,
+      passwordLoginEnabled,
+      registrationEnabled,
+      emailVerificationEnabled: registrationEnabled && data?.email_verification_enabled === true,
+      phoneLoginEnabled: passwordLoginEnabled && site?.sms_auth_enabled === true,
+      smsRegistrationEnabled: passwordLoginEnabled && nativeSmsRegistrationAllowed(site),
+      smsPasswordResetEnabled: nativeSmsPasswordResetAllowed(site),
       ...providers,
     } }
   } finally {
     await context.dispose()
   }
+}
+
+function nativeSmsRegistrationAllowed(site) {
+  return site?.register_enabled === true && site.sms_auth_enabled === true &&
+    site.turnstile_check === false &&
+    site.user_agreement_enabled === false && site.privacy_policy_enabled === false
+}
+
+let pendingSmsRegistration
+let pendingSmsPasswordReset
+
+function nativeSmsPasswordResetAllowed(site) {
+  return site?.sms_auth_enabled === true && site.sms_password_reset_enabled === true && site.turnstile_check === false
+}
+
+export async function desktopSmsPasswordReset({ phone, password, verificationCode }) {
+  const origin = originFromEnvironment()
+  const { data: site } = await requestApi('/status', { origin, timeoutMs: 8000 })
+  if (!nativeSmsPasswordResetAllowed(site)) {
+    throw desktopAuthError('AUTH_UNAVAILABLE', '当前站点暂不支持在面板内通过短信重置密码。')
+  }
+  const body = { mode: 'reset', phone }
+  if (password === undefined) {
+    const { data } = await requestApi('/user/sms/send', { origin, method: 'POST', body })
+    if (!data?.challenge || typeof data.challenge !== 'string') {
+      throw desktopAuthError('AUTH_UNAVAILABLE', '未收到短信验证请求。')
+    }
+    pendingSmsPasswordReset = { origin, phone, challenge: data.challenge, expires: Date.now() + 5 * 60_000 }
+    return { passwordResetVerificationSent: true }
+  }
+  const pending = pendingSmsPasswordReset
+  if (pending?.origin !== origin || pending.phone !== phone || Date.now() >= pending.expires) {
+    throw desktopAuthError('AUTH_SMS_EXPIRED', '请重新发送短信验证码。')
+  }
+  const { success } = await requestApi('/user/sms/verify', {
+    origin, method: 'POST', body: { ...body, challenge: pending.challenge, code: verificationCode, password },
+  })
+  if (success !== true) throw desktopAuthError('AUTH_REJECTED', '密码重置未完成。')
+  pendingSmsPasswordReset = undefined
+  return { passwordReset: true }
+}
+
+export async function desktopSmsRegistration({ phone, password, verificationCode } = {}) {
+  const origin = originFromEnvironment()
+  const { data: site } = await requestApi('/status', { origin, timeoutMs: 8000 })
+  if (!nativeSmsRegistrationAllowed(site)) {
+    throw desktopAuthError('AUTH_SMS_UNAVAILABLE', '站点暂不支持在此面板内进行手机号注册。')
+  }
+  const body = { mode: 'register', phone }
+  if (password === undefined) {
+    const { data } = await requestApi('/user/sms/send', { origin, method: 'POST', body })
+    if (typeof data?.challenge !== 'string' || !data.challenge) {
+      throw desktopAuthError('AUTH_SMS_UNAVAILABLE', '未收到短信验证请求，请重新发送。')
+    }
+    pendingSmsRegistration = { origin, phone, challenge: data.challenge, expires: Date.now() + 5 * 60_000 }
+    return { smsSent: true }
+  }
+  const pending = pendingSmsRegistration
+  if (pending?.origin !== origin || pending.phone !== phone || pending.expires <= Date.now()) {
+    throw desktopAuthError('AUTH_SMS_EXPIRED', '请重新发送短信验证码。')
+  }
+  const result = await requestApi('/user/sms/verify', {
+    origin, method: 'POST', body: { ...body, challenge: pending.challenge, code: verificationCode, password },
+  })
+  if (result.success !== true) throw desktopAuthError('AUTH_REJECTED', '手机号注册未完成。')
+  pendingSmsRegistration = undefined
+  return { registered: true }
 }
 
 export async function desktopRegister({ username, password, email, verificationCode } = {}) {
